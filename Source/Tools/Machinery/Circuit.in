@@ -1,0 +1,211 @@
+    // Windows magazine. Every stored disc occupies exactly one moving seat.
+    // slot[] is the reference permutation. pocket[] is the live assignment.
+    public const int Loop=0,Draw=1,Rotary=2,Wind=3;
+    public const float Unit=.130f*Mathf.PI, SeatPitch=28f*Unit, Guide=9.36f;
+    public const float PivotZ=22.52f, Arm=4.875f;
+    public readonly int[] pocket=new int[14];
+    public readonly float[] drawLength=new float[3];
+    public int branch=-1;
+    public float travelLoad,takeUp,setDown,nominal;
+    internal System.Action<WIMachinery> SetTransmission=null;
+    readonly float[] take=new float[22],seat=new float[22],span=new float[22],speed=new float[22];
+    readonly int[] kind=new int[22];
+    readonly Vector3[] proposed=new Vector3[14];
+    readonly float[] proposedTurn=new float[14];
+    int retiring,advance;
+    float phaseStart,rejectedAt;
+    bool driveDirty;
+
+    // One side in pitch coordinates: 36,7,24,24,19,72 teeth. Positive
+    // tangent points east at the nose. The mirrored half runs in reverse.
+    public static Vector3 Raceline(float address,out float turn)
+    {
+        const float r=Guide,n=6.04f,a=n+7f*Unit,b=a+r*1.7320508075688772f,s=b+19f*Unit;
+        const float angle=Mathf.PI/72f;
+        float t=address*28f;
+        if(t<0)t+=364f;
+        if(t>=364f)t-=364f;
+        bool other=t>182f;
+        if(other)t=364f-t;
+        float x,z,alpha,u;
+        if(t<=36){
+            alpha=t*angle;x=r*Mathf.Sin(alpha);z=n-r*Mathf.Cos(alpha);
+        }else if(t<=43){
+            x=r;z=n+(t-36f)*Unit;alpha=Mathf.PI*.5f;
+        }else if(t<=67){
+            u=(t-43)*angle;x=2*r-r*Mathf.Cos(u);z=a+r*Mathf.Sin(u);alpha=Mathf.PI*.5f-u;
+        }else if(t<=91){
+            u=(91-t)*angle;x=r+r*Mathf.Cos(u);z=b-r*Mathf.Sin(u);alpha=Mathf.PI*.5f-u;
+        }else if(t<=110){
+            x=2*r;z=b+(t-91)*Unit;alpha=Mathf.PI*.5f;
+        }else{
+            u=(t-110)*angle*.5f;x=2*r*Mathf.Cos(u);z=s+2*r*Mathf.Sin(u);alpha=Mathf.PI*.5f+u;
+        }
+        turn=other?alpha-Mathf.PI:Mathf.PI-alpha;
+        return new Vector3(HubX+(other?-x:x),-21.97f,-8.99f+z);
+    }
+
+    void SetDisc(int k,Vector3 p,float angle)
+    {
+        beds[k].localPosition=Mirror(p);
+        orientation[k]=angle;
+        if(k!=0)units[k].localRotation=Yaw(angle);
+    }
+
+    void ResetCircuit(int station)
+    {
+        // A survey view may begin with any exhibit upstairs. Exchange the
+        // requested slot with the initial court, without inventing a standby.
+        for(int k=0;k<14;k++)
+        {
+            int item=k==station?-1:k==0?slot[station]:slot[k];
+            pocket[k]=item;
+            if(item<0)SetDisc(k,hub,Face);
+            else {Vector3 home=Raceline(item,out float angle);SetDisc(k,home,angle);}
+        }
+        drawLength[Loop]=drawLength[Draw]=drawLength[Rotary]=0;
+        phaseStart=nominal=travelLoad=takeUp=setDown=rejectedAt=0;
+        branch=-1;advance=0;
+    }
+    float TravelRatio(float t,float edge)
+    {
+        if(t<=0f)return 0f;
+        if(t>=1f)return 1f;
+        float u=Mathf.Min(t,1f-t);
+        if(u>=edge)return (t-.5f*edge)/(1f-edge);
+        float f=u/edge;
+        float d=f*f*f*(1f-.5f*f)*edge/(1f-edge);
+        return t<.5f?d:1f-d;
+    }
+    float ShortAngle(float a,float b)=>Mathf.Repeat(b-a+Mathf.PI,Tau)-Mathf.PI;
+
+    void AddLeg(int type,int key,Vector3 a,Vector3 b,float yawA,float yawB,float path=0)
+    {
+        float metres=path!=0?path:Vector3.Distance(a,b);
+        if(metres<.001f)return;
+        int j=motionCount++;
+        bool lift=type==Wind;
+        float v=lift?(key<0?4.25f:2.45f):type==Loop?3.16f:type==Rotary?2.12f:3.32f;
+        float cruise=metres/v,edge=Mathf.Clamp(cruise*.247f,.60f,1.48f);
+        take[j]=lift?(key<0?.26f:.43f):type==Loop?.55f:type==Rotary?.63f:.28f;
+        seat[j]=lift?(key<0?.18f:.33f):type==Loop?.39f:type==Rotary?.53f:.21f;
+        kind[j]=type;
+        id[j]=key;origin[j]=a;destination[j]=b;carry[j]=lift;
+        span[j]=metres;speed[j]=v;started[j]=motionDuration;
+        length[j]=take[j]+cruise+edge+seat[j];
+        ramp[j]=edge/(cruise+edge);
+        turnStart[j]=yawA;turnEnd[j]=yawB;
+        motionDuration+=length[j];
+    }
+    public bool Choose(int index)
+    {
+        if(busy || index==currentPlatform || index<0 || index>=14)return false;
+        InitializeMotion();
+        menuRequested=false;
+        motionIndex=motionCount=0;
+        motionT=motionDuration=motionSpeed=motionProgress=0;
+        retiring=currentPlatform;
+        targetPlatform=index;
+        advance=pocket[index]>6?13-pocket[index]:-pocket[index];
+        var near=landing+new Vector3(0,0,PivotZ-Arm);
+        var far=landing+new Vector3(0,0,PivotZ+Arm);
+        // Index the entire chain. The withdrawn seat remains at the mouth.
+        // Both loads use the same drawbar and exchange the ends of the beam.
+        if(advance!=0)AddLeg(Loop,index,Mirror(beds[index].localPosition),porch,
+            orientation[index],Mathf.PI,Mathf.Abs(advance)*SeatPitch);
+        AddLeg(Draw,index,porch,far,Mathf.PI,Mathf.PI);
+        AddLeg(Wind,-1,landing,hub,0,0);
+        AddLeg(Wind,retiring,hub,landing,Face,0);
+        AddLeg(Draw,retiring,landing,near,0,0);
+        AddLeg(Rotary,index,far,near,Mathf.PI,0,Mathf.PI*Arm);
+        AddLeg(Draw,index,near,landing,0,0);
+        AddLeg(Wind,index,landing,hub,0,Face);
+        AddLeg(Wind,-1,hub,landing,0,0);
+        // There are only thirteen seats. Until the outgoing load fills the
+        // vacant socket, neither the long drawbar nor the chain is free.
+        AddLeg(Draw,retiring,far,porch,-Mathf.PI,-Mathf.PI);
+        busy=true;pinched=false;
+        BeginLeg();
+        RefreshDrive(false);
+        return true;
+    }
+    void BeginLeg()
+    {
+        int j=motionIndex;
+        movingPlatform=id[j];travelStart=origin[j];travelEnd=destination[j];
+        platePosition=travelStart;
+        movePhase=0;carrying=carry[j];
+        branch=kind[j];
+        phaseStart=carrying?0:drawLength[branch];
+        nominal=speed[j];
+        travelLoad=takeUp=setDown=0;
+        moveDirection=carrying?1:2;
+    }
+    void SetLoad(int j,float elapsed,float left)
+    {
+        takeUp=Smooth(0,take[j],elapsed);
+        setDown=1f-Smooth(0,seat[j],left);
+        travelLoad=takeUp*(1f-setDown);
+    }
+
+    // One transaction for all 13 coupled seats or both turntable loads.
+    // No rider, insert, gear or command clock advances on a failed probe.
+    bool AdvanceGroup(int j,float t,float step,float elapsed,float left,bool probe)
+    {
+        bool loop=kind[j]==Loop;
+        int rider=-1;
+        bool ridingBridge=false;
+        Vector3 shift=Vector3.zero;
+        float spin=0;
+        float beta=Mathf.PI*step;
+        if(!loop){
+            Vector3 mid=landing+new Vector3(0,0,PivotZ);
+            // The exposed plate between the saddles turns with them.
+            // Only a grounded occupant of the bridge follows the rotation.
+            Vector3 deck=actor-mid;
+            if(!actorLocked&&!flying&&onFloor&&Mathf.Abs(deck.y+Sill)<.101f&&Flat(deck)<9.28f*9.28f){
+                ridingBridge=true;
+                spin=Mathf.PI*(movePhase-step);
+                shift=Rotate(deck,spin)-deck;
+            }
+            var q=step>=1?new Vector3(0,0,Arm):new Vector3(Arm*Mathf.Sin(beta),0,-Arm*Mathf.Cos(beta));
+            proposed[retiring]=mid+q;proposed[targetPlatform]=mid-q;
+            proposedTurn[retiring]=-beta;proposedTurn[targetPlatform]=Mathf.PI-beta;
+        }
+        for(int k=0;k<14;k++)
+        {
+            if(loop){
+                if(k==retiring)continue;
+                proposed[k]=Raceline(pocket[k]+advance*step,out proposedTurn[k]);
+            }
+            else if(k!=retiring && k!=targetPlatform)continue;
+            if(actorLocked||ridingBridge)continue;
+            Vector3 old=Mirror(beds[k].localPosition),before=actor-old;
+            Vector3 near=actor-proposed[k];
+            if(Mathf.Min(Flat(before),Flat(near))>=19.87f)continue;
+            if(IsRider(k,before)){
+                rider=k;
+                shift=proposed[k]-old;
+                if(k!=0 && Flat(before)<15.23f){
+                    spin=ShortAngle(orientation[k],proposedTurn[k]);
+                    shift+=Rotate(before,spin)-before;
+                }
+                continue;
+            }
+            if(near.y>heights[k]+.086f || near.y+actorHeight<=-Sill-.026f)continue;
+            if(HitsPlate(k,before,near,proposedTurn[k]))return false;
+            if(Flat(near)<Flat(before) && near.y<-.802f && near.y+actorHeight>-1.664f)return false;
+        }
+        if(probe)return true;
+        for(int k=0;k<14;k++)
+        {
+            if(loop?k==retiring:(k!=retiring && k!=targetPlatform))continue;
+            SetDisc(k,proposed[k],proposedTurn[k]);
+        }
+        if(rider>=0||ridingBridge)Transport(shift,spin);
+        drawLength[kind[j]]=phaseStart+step*(loop?advance*SeatPitch:Mathf.PI*Arm);
+        motionSpeed=span[j]*Mathf.Max(0,step-movePhase)/Mathf.Max(.0001f,t-motionT);
+        platePosition=proposed[targetPlatform];turnAngle=proposedTurn[targetPlatform];
+        movePhase=step;SetLoad(j,elapsed,left);
+        return true;
+    }

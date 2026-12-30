@@ -1,0 +1,76 @@
+// Keep a four-texel border around each group for the original nine taps.
+// The larger tile shares more of that border, without changing any sample,
+// threshold or weight. The compact entry is for timings in -wi-study.
+#pragma kernel Convolve
+#pragma kernel ConvolveSmall GLOW_COMPACT
+#pragma target 5.0
+Texture2D<float4> _WI_Bright;
+RWTexture2D<float4> _WI_Blur;
+SamplerState WI_linear_clamp_sampler;
+float4 _WI_BlurSize, _WI_Highlight;
+#ifdef GLOW_COMPACT
+#define GLOW_SIZE 8
+#else
+#define GLOW_SIZE 16
+#endif
+#define GLOW_PAD (GLOW_SIZE+8)
+groupshared float3 rows[GLOW_PAD*GLOW_PAD];
+groupshared float3 columns[GLOW_PAD*GLOW_SIZE];
+
+float3 Tap(float2 uv)
+{
+    float3 c=max(0.,_WI_Bright.SampleLevel(WI_linear_clamp_sampler,uv,0.).rgb);
+    if (_WI_Highlight.z>.5) c/=1.+dot(c,float3(.299,.587,.114)/12.);
+    return c;
+}
+float3 Row(int x)
+{
+    return rows[x]*.2024+(rows[x+1]+rows[x-1])*.179+(rows[x+2]+rows[x-2])*.124+
+           (rows[x+3]+rows[x-3])*.0672+(rows[x+4]+rows[x-4])*.0285;
+}
+
+#ifdef GLOW_COMPACT
+[numthreads(8,8,1)]
+void ConvolveSmall(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,
+                   uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+#else
+[numthreads(16,16,1)]
+void Convolve(uint3 id:SV_DispatchThreadID,uint3 local:SV_GroupThreadID,
+              uint3 group:SV_GroupID,uint lane:SV_GroupIndex)
+#endif
+{
+    // A 16x16 tile plus the four-texel halo needs 12x12 groups of
+    // four bilinear taps. Keep the 2x2 arithmetic at odd image sizes.
+    const uint pairs=GLOW_PAD/2;
+    if(lane<pairs*pairs)
+    {
+        uint2 p=uint2(lane%pairs,lane/pairs)*2u;
+        float2 uv=(float2(group.xy*GLOW_SIZE+p)-3.5)*_WI_BlurSize.zw;
+        int at=p.x+GLOW_PAD*p.y;
+        rows[at]=Tap(uv);
+        rows[at+1]=Tap(uv+float2(_WI_BlurSize.z,0.));
+        rows[at+GLOW_PAD]=Tap(uv+float2(0.,_WI_BlurSize.w));
+        rows[at+GLOW_PAD+1]=Tap(uv+_WI_BlurSize.zw);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    int first=local.y*GLOW_PAD+local.x+4;
+    columns[lane]=Row(first);
+    if(local.y<8)columns[lane+GLOW_SIZE*GLOW_SIZE]=Row(first+GLOW_SIZE*GLOW_PAD);
+    GroupMemoryBarrierWithGroupSync();
+    if(any(id.xy>=uint2(_WI_BlurSize.xy)))return;
+
+    int y=lane+4*GLOW_SIZE;
+    float3 c=columns[y]*.2024+(columns[y+GLOW_SIZE]+columns[y-GLOW_SIZE])*.179+
+             (columns[y+2*GLOW_SIZE]+columns[y-2*GLOW_SIZE])*.124+
+             (columns[y+3*GLOW_SIZE]+columns[y-3*GLOW_SIZE])*.0672+
+             (columns[y+4*GLOW_SIZE]+columns[y-4*GLOW_SIZE])*.0285;
+    if (_WI_Highlight.z>.5) c/=max(.0001,1.-dot(c,float3(.299,.587,.114)/12.));
+    c*=_WI_Highlight.x;
+    if (_WI_Highlight.z>.5)
+    {
+        c*=1.008;
+        float feedback=smoothstep(_WI_Highlight.y,_WI_Highlight.y+2.,max(c.r,max(c.g,c.b)));
+        c=min(c*feedback,12.);
+    }
+    _WI_Blur[id.xy]=float4(c,1.);
+}

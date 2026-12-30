@@ -1,0 +1,143 @@
+// Generated from Tools/Machinery. Inputs, outputs and all Transform references
+// are in Unity world metres. The authored mechanism equations run in the right-
+// handed coordinates of Depths and convert only at scene/API boundaries.
+using UnityEngine;
+@imports@
+
+@controller@
+{
+@desktop@
+    public Transform[] rig, clockHands, rollers, links, beds, units, drives;
+    public Transform[] pushers, shutters, gears, marks;
+    public BoxCollider[] shutterBoxes;
+    public Material[] paint;
+    public string[] markKey, markPart, platformKeys, platformNames;
+    public Vector3[] markPoint, homes, hullOrigin, hullX, hullY, hullZ;
+    public Vector4[] hullSize;
+    public bool[] hullSpin;
+    public int[] hullStart, slot;
+    public float[] reach, heights, parkedTurn, jackLead, pump, rack, rail;
+    public Vector3[] assemblyOrigin;
+
+    // Published channels for the player, UI, acoustics and diagnostics.
+    public string prompt="";
+    public string focus="";
+    public bool menuRequested, busy, pinched, carrying, flying, actorLocked;
+    public bool onFloor=true;
+    public int currentPlatform, targetPlatform, movingPlatform=-1;
+    public int liftMode, motionIndex, motionCount, lastCall, moveDirection;
+    public float[] cabinDoors=new float[3];
+    public float hatch, sluice, gate, gateFraction, gateTarget;
+    public float liftHeight=-3.864f, liftSpeed, cabDoor, topDoor, bottomDoor;
+    public float surgery, vaultLeaf, louvre, lid, safe, aid, latch=.558f;
+    public float motionT, motionDuration, motionSpeed, turnAngle, motionProgress, movePhase;
+    public float rideYaw, iris, hoistHeight, driveMetres;
+    public Vector3 rideDelta, platePosition, travelStart, travelEnd;
+
+    const float Upper=-3.864f;
+    const float Lower=-21.60f;
+    const float HubX=41.94f;
+    const float GateZ=-17.153f;
+    const float ShaftZ=-53.36f;
+    const float Face=-.7853981633974483f;
+    const float Tau=6.283185307179586f;
+    const float RadToDeg=57.29577951308232f;
+    private Vector3 hub=new Vector3(41.94f,0f,-8.99f);
+    private Vector3 landing=new Vector3(41.94f,-21.97f,-8.99f);
+    private Vector3 lowerDock=new Vector3(41.94f,-40.15f,-8.99f);
+    private Vector3 porch=new Vector3(41.94f,-21.97f,-12.31f);
+    const float Sill=1.68f;
+    private Vector3 actor, gaze, head, ride;
+    private float actorHeight, actorRadius;
+    private int selected=-1;
+    private bool initialized;
+    private int[] id=new int[22];
+    private Vector3[] origin=new Vector3[22];
+    private Vector3[] destination=new Vector3[22];
+    private bool[] carry=new bool[22];
+    private float[] started=new float[22];
+    private float[] length=new float[22];
+    private float[] ramp=new float[22];
+    private float[] turnStart=new float[22];
+    private float[] turnEnd=new float[22];
+    private float[] orientation=new float[14];
+    private float[] goals=new float[12];
+    private bool carOpen;
+    private float fromY, sendY, rideTime;
+    private float lastExtension=-999f, lastTrain=-999f, previousGate=-1f;
+    private int priorRolling=-1;
+    private float[] escapement=new float[] {1f,-1.616f,.862f,-1.038f,1.296f,-1.022f,.712f,-1.491f};
+    private float[] idler=new float[] {1.526f,1.42f,1.9f,1.44f,1.83f,1.89f,1.386f,1.609f};
+@rig@
+@paint@
+    Vector3 Mirror(Vector3 p){return new Vector3(p.x,p.y,-p.z);}
+    float Glide(float t){return t*t*(3f-2f*t);}
+    float Smooth(float a,float b,float t){return Glide(Mathf.Clamp01((t-a)/(b-a)));}
+    float Flat(Vector3 p){return p.x*p.x+p.z*p.z;}
+    Quaternion Yaw(float a){return Quaternion.AngleAxis(-RadToDeg*a,Vector3.up);}
+    Quaternion Spin(float a){return Quaternion.AngleAxis(RadToDeg*a,Vector3.forward);}
+    Vector3 Rotate(Vector3 v,float a)
+    {
+        float c=Mathf.Cos(a), s=Mathf.Sin(a);
+        return new Vector3(v.x*c+v.z*s,v.y,-v.x*s+v.z*c);
+    }
+    void SetY(Transform t,float y)
+    {
+        Vector3 p=t.localPosition;
+        p.y=y;
+        t.localPosition=p;
+    }
+    void SetX(Transform t,float x)
+    {
+        Vector3 p=t.localPosition;
+        p.x=x;
+        t.localPosition=p;
+    }
+    void InitializeMotion()
+    {
+        if(initialized)return;
+        initialized=true;
+        for(int i=0;i<14;i++)orientation[i]=i==0?Face:parkedTurn[i];
+        ApplyCabin();
+        ApplyCold();
+        ApplyLiftFit();
+        ApplyCage();
+        RefreshDrive(true);
+    }
+    void Integrate(float dt,Vector3 feet,Vector3 eye,Vector3 look,float height,float radius)
+    {
+        InitializeMotion();
+        actor=Mirror(feet);
+        head=Mirror(eye);
+        gaze=Mirror(look).normalized;
+        actorHeight=Mathf.Max(.38f,height);
+        actorRadius=Mathf.Clamp(radius,.08f,actorHeight*.5f);
+        ride=Vector3.zero;
+        rideYaw=0;
+        float duration=Mathf.Clamp(dt,0,.32f);
+        int slices=Mathf.Max(1,Mathf.CeilToInt(duration/.02f));
+        float step=duration/slices;
+        if(step>0)
+        {
+            bool stopped=false;
+            for(int j=0;j<slices;j++)
+            {
+                TickCabin(step);
+                TickLift(step);
+                TickCold(step);
+                if(busy && !stopped)TickExchange(step);
+                if(pinched)stopped=true;
+            }
+            if(busy || driveDirty)RefreshDrive(false);
+            if(previousGate!=gate)DriveGate();
+        }
+        rideDelta=Mirror(ride);
+        FindMark();
+    }
+    void Transport(Vector3 delta,float spin)
+    {
+        actor+=delta;
+        head+=delta;
+        ride+=delta;
+        rideYaw-=spin*RadToDeg;
+    }

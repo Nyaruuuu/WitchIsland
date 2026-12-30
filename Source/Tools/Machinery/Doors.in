@@ -1,0 +1,205 @@
+    Vector2 RotateArm(Vector2 v,float a)
+    {
+        float s=Mathf.Sin(a),c=Mathf.Cos(a);
+        return new Vector2(v.x*c-v.y*s,v.x*s+v.y*c);
+    }
+    void ApplyCabin()
+    {
+        Vector4 angles=Vector4.zero;
+        for(int i=0;i<3;i++)
+        {
+            angles[i]=Glide(cabinDoors[i]);
+            rig[R_FireLeaf+i].localRotation=Yaw(1.639f*angles[i]);
+        }
+        float k=Smooth(.382f,1f,hatch);
+        float slide=Smooth(0,.354f,hatch);
+        Vector3 p=rig[R_WaterShelf].localPosition;
+        p.z=-.473f-1.656f*slide;
+        rig[R_WaterShelf].localPosition=p;
+        rig[R_Lip].localPosition=new Vector3(1.874f-.392f*Smooth(.177f,.389f,hatch),-.113f*Smooth(0,.177f,hatch),.455f);
+        float a=-1.052f*k;
+        float h=.383f*k;
+        SetY(rig[R_Secret],h);
+        rig[R_Secret].localRotation=Spin(a);
+        Vector2 heel=RotateArm(new Vector2(-.025f,-.067f),a)+Vector2.up*(h+.129f);
+        Vector2 top=RotateArm(new Vector2(-.829f,-.069f),a)+Vector2.up*(h+.129f);
+        for(int b=0;b<4;b++)
+        {
+            Transform arm=rig[R_Upright+b];
+            bool show=k>.035f;
+            if(arm.gameObject.activeSelf!=show)arm.gameObject.SetActive(show);
+            if(!show)continue;
+            Vector2 delta=(b==0?top:heel)+Vector2.right*(b>=2?.057f:.483f);
+            arm.localRotation=Spin(Mathf.Atan2(delta.y,delta.x)-.5f*Mathf.PI);
+            float stretch=delta.magnitude/.11f;
+            for(int j=0;j<arm.childCount;j++)
+            {
+                Transform rod=arm.GetChild(j);
+                Vector3 scale=rod.localScale;scale.y=stretch;rod.localScale=scale;
+            }
+        }
+        for(int c=0;c<2;c++)
+        {
+            paint[c].SetVector("_WI_door",angles);
+            paint[c].SetFloat("_WI_hatch",k);
+            paint[c].SetFloat("_WI_slide",slide);
+        }
+    }
+    void TickCabin(float dt)
+    {
+        bool dirty=false;
+        for(int i=0;i<3;i++)
+        {
+            if(cabinDoors[i]==goals[i])continue;
+            float u=Mathf.MoveTowards(cabinDoors[i],goals[i],dt*1.54f);
+            if(!DoorClear(rig[R_FireLeaf+i],1.639f*Glide(u),.884f,2.08f))continue;
+            cabinDoors[i]=u;
+            dirty=true;
+        }
+        if(hatch!=goals[3] && HatchClear()){hatch=Mathf.MoveTowards(hatch,goals[3],.501f*dt);dirty=true;}
+        if(dirty)ApplyCabin();
+    }
+    void CallLift()
+    {
+        if(liftMode!=0 || !SillClear() || !RoofClear())return;
+        lastCall++;
+        float target=focus=="upper"?Upper:(focus=="lower"?Lower:(liftHeight>Lower+.1f?Lower:Upper));
+        if(Mathf.Abs(target-liftHeight)<.01f){carOpen=!carOpen;return;}
+        carOpen=false;
+        goals[7]=0;
+        liftMode=1;
+        sendY=target;
+        fromY=liftHeight;
+        rideTime=0;
+    }
+    void SetShutter(int i,float k)
+    {
+        float eased=Glide(k);
+        float scale=1f-.952f*eased;
+        float side=-1.234f*eased;
+        Vector3 size=shutters[i].localScale;
+        size.x=scale;
+        shutters[i].localScale=size;
+        SetX(shutters[i],side);
+        size=shutterBoxes[i].size;
+        size.x=2.432f*scale;
+        shutterBoxes[i].size=size;
+        SetX(shutterBoxes[i].transform,side);
+    }
+    void ApplyCage()
+    {
+        SetY(rig[R_Cage],liftHeight);
+        topDoor=Mathf.Abs(liftHeight-Upper)<.023f?cabDoor:0;
+        bottomDoor=Mathf.Abs(liftHeight-Lower)<.023f?cabDoor:0;
+        SetShutter(0,topDoor);SetShutter(1,bottomDoor);SetShutter(2,cabDoor);
+        for(int i=0;i<8;i++)
+        {
+            float k=(liftHeight-Upper)*escapement[i];
+            clockHands[i].localRotation=Spin(k);
+            clockHands[8+i].localRotation=Spin(-k*idler[i]);
+        }
+        paint[M_cab].SetFloat("_WI_lift_y",liftHeight);
+    }
+    void ApplyLiftFit()
+    {
+        rig[R_Surgery].localRotation=Yaw(Mathf.PI+1.645f*Glide(surgery));
+        rig[R_VaultLeaf].localRotation=Yaw(Mathf.PI+1.526f*Glide(vaultLeaf));
+        float x=49.73f-.742f*Smooth(0,.332f,louvre)+.186f*Smooth(.786f,1,louvre);
+        float y=2.55f-2.2584f*Smooth(.257f,.925f,louvre);
+        rig[R_Louvre].localPosition=new Vector3(x,Lower+y,42.412f);
+        rig[R_Louvre].localRotation=Yaw(-.5f*Mathf.PI-.036f*Smooth(.668f,1,louvre))*
+            Quaternion.AngleAxis(.4435f*RadToDeg*Smooth(.51f,1,louvre),Vector3.right);
+        rig[R_Ceiling].localRotation=Spin(1.451f*Glide(lid));
+        paint[M_lab].SetFloat("_WI_grille",Smooth(.81f,.996f,louvre));
+        paint[M_lab].SetFloat("_WI_passage",Glide(vaultLeaf));
+        paint[M_shaft].SetFloat("_WI_tree",Glide(surgery));
+        paint[M_cold].SetFloat("_WI_vault",Glide(vaultLeaf));
+    }
+    void TickLift(float dt)
+    {
+        bool changed=false;
+        if(surgery!=goals[4])
+        {
+            float u=Mathf.MoveTowards(surgery,goals[4],dt*1.598f);
+            if(DoorClear(rig[R_Surgery],Mathf.PI+1.645f*Glide(u),1.638f,2.5f)){surgery=u;changed=true;}
+        }
+        if(vaultLeaf!=goals[5])
+        {
+            float u=Mathf.MoveTowards(vaultLeaf,goals[5],dt*1.1f);
+            if(DoorClear(rig[R_VaultLeaf],Mathf.PI+1.526f*Glide(u),1.418f,2.25f)){vaultLeaf=u;changed=true;}
+        }
+        if(louvre!=goals[6] && !InGrille()){louvre=Mathf.MoveTowards(louvre,goals[6],dt*1.598f);changed=true;}
+        if(lid!=goals[7] && RoofClear()){lid=Mathf.MoveTowards(lid,goals[7],dt*1.598f);changed=true;}
+        if(changed)ApplyLiftFit();
+        if(liftMode!=2)
+        {
+            bool blocked=!carOpen && !SillClear();
+            if(blocked && liftMode==1){liftMode=0;carOpen=true;}
+            if(carOpen || !blocked)
+            {
+                float next=Mathf.MoveTowards(cabDoor,carOpen?1f:0f,dt*1.44f);
+                if(next!=cabDoor){cabDoor=next;ApplyCage();}
+            }
+            if(liftMode!=1 || cabDoor>0 || lid>0)return;
+            if(!RoofClear()){liftMode=0;carOpen=true;return;}
+            liftMode=2;
+        }
+        bool aboard=InCab() && !flying && !actorLocked;
+        rideTime+=dt;
+        float u0=Mathf.Clamp01(rideTime/7.84f);
+        float dst=Mathf.Lerp(fromY,sendY,TravelRatio(u0,.17f));
+        float delta=dst-liftHeight;
+        liftSpeed=delta/Mathf.Max(.0001f,dt);
+        liftHeight=dst;
+        if(aboard)Transport(Vector3.up*delta,0);
+        if(u0>=1f){liftHeight=sendY;liftMode=0;liftSpeed=0;carOpen=true;}
+        ApplyCage();
+    }
+    void ApplyCold()
+    {
+        rig[R_Safe].localRotation=Yaw(Mathf.PI-1.849f*Glide(safe));
+        rig[R_AidWest].localRotation=Yaw(-1.614f*Glide(aid));
+        rig[R_AidEast].localRotation=Yaw(1.614f*Glide(aid));
+        gate=Glide(gateFraction);
+        SetY(rig[R_Portcullis],Lower+gate*3.956f);
+        paint[M_cold].SetFloat("_WI_open",gate);
+        paint[M_cold].SetFloat("_WI_safe",Glide(safe));
+        paint[M_cold].SetFloat("_WI_aid",Glide(aid));
+        paint[M_gate].SetFloat("_WI_open",gate);
+    }
+    void TickCold(float dt)
+    {
+        bool changed=false;
+        if(safe!=goals[8])
+        {
+            float u=Mathf.MoveTowards(safe,goals[8],dt*.863f);
+            if(DoorClear(rig[R_Safe],Mathf.PI-1.849f*Glide(u),1.139f,.895f)){safe=u;changed=true;}
+        }
+        if(aid!=goals[9])
+        {
+            float u=Mathf.MoveTowards(aid,goals[9],dt*1.451f);
+            float angle=1.614f*Glide(u);
+            if(DoorClear(rig[R_AidWest],-angle,.816f,1.529f) && DoorClear(rig[R_AidEast],angle,-.816f,1.529f))
+            {aid=u;changed=true;}
+        }
+        if(gateFraction!=gateTarget)
+        {
+            float u=Mathf.MoveTowards(gateFraction,gateTarget,dt/(gateTarget>.5f?4.2f:4f));
+            bool obstructed=u<gateFraction && Mathf.Abs(actor.z-GateZ)<.872f && Mathf.Abs(actor.x-HubX)<2.616f &&
+                actor.y+actorHeight+.121f>Lower+Glide(u)*3.956f;
+            if(!obstructed){gateFraction=u;changed=true;}
+        }
+        if(changed)ApplyCold();
+        if(sluice!=goals[11])
+        {
+            float u=Mathf.MoveTowards(sluice,goals[11],dt*1.24f);
+            float phi=-1.365f*Glide(u);
+            if(DoorClear(rig[R_DrainDoor],phi,2.042f,2.699f)){sluice=u;rig[R_DrainDoor].localRotation=Yaw(phi);}
+        }
+        float angleGoal=busy?-.63f:.558f;
+        if(latch!=angleGoal)
+        {
+            latch=Mathf.MoveTowards(latch,angleGoal,dt*4.85f);
+            rig[R_Latch].localRotation=Quaternion.AngleAxis(-latch*RadToDeg,Vector3.right);
+        }
+    }

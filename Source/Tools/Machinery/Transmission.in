@@ -1,0 +1,125 @@
+    // A single extension drives the stacked lead screws and the first
+    // pump pair. Horizontal rolling distance drives the other two pumps.
+    void Pose(Transform t,Vector3 p,Quaternion q)
+    {
+        t.localPosition=Mirror(p);
+        t.localRotation=q;
+    }
+    void DriveGate()
+    {
+        if(previousGate==gate)return;
+        previousGate=gate;
+        float lift=rig[R_Portcullis].localPosition.y-rig[R_GateTrack].localPosition.y;
+        float radius=.5f*rack[1]*rack[2];
+        for(int i=0;i<8;i++)
+        {
+            float side=i<4?-1f:1f;
+            Quaternion rear=i<4?Yaw(Mathf.PI):Quaternion.identity;
+            float y=rack[3+(i/2)%2], z=rack[5+i%2];
+            float turn=Mathf.PI/rack[1]-(y+lift)/radius;
+            float spin=(Mathf.PI-rack[1]*turn)/rack[0];
+            Pose(gears[i],new Vector3(side*rack[7],y,z),rear*Spin(spin));
+            Pose(gears[8+i],new Vector3(side*rack[8],y,z),rear*Spin(turn));
+        }
+    }
+    void PumpStation(int i,float metres)
+    {
+        float x=pump[i];
+        float phase=metres/pump[4]+(i%2==1?Mathf.PI*.5f:0);
+        float slave=-Mathf.PI*.5f+(pump[5]*(Mathf.PI*.5f-phase)-Mathf.PI)/pump[6];
+        float dx=pump[7]*Mathf.Cos(phase);
+        float y=pump[8]+pump[7]*Mathf.Sin(phase);
+        float lean=Mathf.Asin(dx/pump[9]);
+        float top=y+pump[9]*Mathf.Cos(lean);
+        Quaternion back=Yaw(Mathf.PI);
+        Pose(pushers[i],new Vector3(x,pump[8],pump[10]),back*Spin(phase));
+        Pose(pushers[i+4],new Vector3(x,pump[11],pump[10]),back*Spin(slave));
+        Pose(pushers[i+8],new Vector3(x-dx,y,pump[12]),back*Spin(lean));
+        Pose(pushers[i+12],new Vector3(x,top,pump[12]),back);
+    }
+    void Roll(int key,Vector3 offset,float shunt)
+    {
+        int n=key*8, m=key*4;
+        Quaternion flip=Quaternion.AngleAxis(180,Vector3.right);
+        for(int bank=0;bank<2;bank++)
+        {
+            Quaternion frame=Yaw(-Mathf.PI*.5f*bank);
+            float angle=-(bank==0?offset.x:offset.z)/rail[0];
+            Quaternion spin=frame*Spin(angle);
+            float y=rail[1]+rail[2]*Mathf.Max(0,bank==0?-shunt:shunt);
+            for(int sign=-1;sign<=1;sign+=2)
+            {
+                Quaternion hubAngle=sign>0?spin:spin*flip;
+                for(int side=-1;side<=1;side+=2)
+                {
+                    Vector3 p=frame*new Vector3(side*rail[3],y,-sign*rail[4]);
+                    rollers[n].localPosition=p;
+                    rollers[n].localRotation=hubAngle;
+                    n++;
+                }
+                Vector3 pin=frame*new Vector3(rail[5]*Mathf.Cos(angle),y+rail[5]*Mathf.Sin(angle),-sign*(rail[4]+rail[6]));
+                links[m].localPosition=pin;
+                links[m].localRotation=bank==0?frame:frame*flip;
+                m++;
+            }
+        }
+    }
+    void RefreshDrive(bool force)
+    {
+        driveDirty=false;
+        hoistHeight=rig[R_Hoist].localPosition.y;
+        float extension=hoistHeight-(lowerDock.y-Sill);
+        if(extension!=lastExtension || force)
+        {
+            lastExtension=extension;
+            float turn=0;
+            for(int i=3;i>=0;i--)
+            {
+                SetY(rig[R_Ram0+i],lowerDock.y-Sill-.898f-.188f*i+extension*(1f-i*.25f));
+                turn+=Tau*extension*.25f/jackLead[i];
+                rig[R_JackThread0+i].localRotation=Yaw(turn);
+            }
+            PumpStation(0,extension);PumpStation(1,extension);
+        }
+        int rolling=busy && !carrying?movingPlatform:-1;
+        float shunt=0;
+        if(rolling>=0)
+        {
+            float gap=Mathf.Min(Vector3.Distance(platePosition,travelStart),Vector3.Distance(platePosition,travelEnd));
+            shunt=Smooth(0,.152f,gap)*(Mathf.Abs(travelStart.x-travelEnd.x)>.01f?1f:-1f);
+        }
+        Vector4 north=Vector4.zero,south=Vector4.zero,far=Vector4.zero;
+        float metres=0;
+        for(int key=0;key<14;key++)
+        {
+            Vector3 p=Mirror(beds[key].localPosition);
+            Vector3 rel=p-hub;
+            metres+=rel.x+rel.z;
+            if(force || key==rolling || key==priorRolling)Roll(key,rel,key==rolling?shunt:0);
+            int ix=slot[key];
+            if(ix<0)continue;
+            float fill=1f-Smooth(.001f,.991f,(p-homes[key]).sqrMagnitude);
+            if(ix<4)north[ix]=fill;
+            else if(ix<8)south[ix-4]=fill;
+            else far[ix-8]=fill;
+        }
+        priorRolling=rolling;
+        driveMetres=metres;
+        if(lastTrain!=metres || force){lastTrain=metres;PumpStation(2,metres);PumpStation(3,metres);}
+        DriveGate();
+        Vector3 a=Mirror(beds[2].localPosition), c=Mirror(beds[1].localPosition);
+        float running=busy && !pinched?1f:0;
+        Material main=paint[M_machinery], depot=paint[M_arsenal];
+        main.SetVector("_WI_plates",new Vector4(a.x,a.y,c.x,c.y));
+        main.SetVector("_WI_near_z",new Vector4(a.z,c.z,0,0));
+        main.SetFloat("_WI_running",running);
+        main.SetFloat("_WI_hoist_y",hoistHeight);
+        depot.SetFloat("_WI_hoist_y",hoistHeight);
+        Vector3 shuttle=busy && movingPlatform>=0?Mirror(beds[movingPlatform].localPosition):new Vector3(0,-150,0);
+        depot.SetVector("_WI_shuttle",new Vector4(shuttle.x,shuttle.y,shuttle.z,0));
+        depot.SetVector("_WI_feet_north",north);
+        depot.SetVector("_WI_feet_south",south);
+        depot.SetVector("_WI_feet_far",far);
+        depot.SetFloat("_WI_running",running);
+        paint[M_crucible].SetFloat("_WI_exposure",Smooth(-5f,-.11f,beds[5].localPosition.y));
+    }

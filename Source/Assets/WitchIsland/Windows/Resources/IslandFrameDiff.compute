@@ -1,0 +1,366 @@
+// Development-only frame comparison. All inputs are sRGB LDR render textures.
+// Scores are in encoded 8-bit levels, so the thresholds match saved captures.
+#pragma kernel Scan
+#pragma kernel Luminance
+#pragma kernel Surfaces
+#pragma kernel RecordPhase
+#pragma kernel InspectCycles
+#pragma kernel RecordMask
+Texture2D<float4> CurrentFrame;
+Texture2D<float4> BeforeFrame;
+Texture2D<float4> PrecedingFrame;
+int InspectPulses;
+Texture2D<float4> ControlFrame;
+RWStructuredBuffer<uint4> Metrics;
+groupshared uint4 pairCounts[256], motionCounts[256], imageCounts[256];
+groupshared uint4 pulseCounts[256],tintCounts[256];
+// A pixel is a candidate for a one-frame flash only if it is outside the
+// combined colour envelope of both neighbouring frames (3x3 footprint).
+// This is a ranking signal. Occlusion, panning and real reflections can pulse.
+uint Pulse(uint2 p,uint2 size,uint3 mid)
+{
+    float3 lo=1,hi=0;
+    [unroll] for(int dy=-1;dy<=1;dy++)[unroll] for(int dx=-1;dx<=1;dx++){
+        int2 q=clamp(int2(p)+int2(dx,dy),int2(0,0),int2(size)-1);
+        float3 a=CurrentFrame.Load(int3(q,0)).rgb;
+        float3 b=PrecedingFrame.Load(int3(q,0)).rgb;
+        lo=min(lo,min(a,b));hi=max(hi,max(a,b));
+    }
+    lo=saturate(lo);hi=saturate(hi);
+    float3 low=lerp(12.92*lo,1.055*pow(lo,1.0/2.4)-0.055,step(0.0031308,lo));
+    float3 high=lerp(12.92*hi,1.055*pow(hi,1.0/2.4)-0.055,step(0.0031308,hi));
+    float3 error=abs((float3)mid-clamp((float3)mid,round(saturate(low)*255),round(saturate(high)*255)));
+    return (uint)max(error.r,max(error.g,error.b));
+}
+uint3 Encode(float3 c)
+{
+    c=saturate(c);
+    float3 rgb=lerp(12.92*c, 1.055*pow(c,1.0/2.4)-0.055, step(0.0031308,c));
+    return (uint3)round(rgb*255.0);
+}
+uint Span(uint3 a,uint3 b)
+{
+    uint3 d=max(a,b)-min(a,b);
+    return max(d.r,max(d.g,d.b));
+}
+// Compact readback for offline motion-compensated inspection. Store four
+// encoded luma bytes per word, left to right, starting at the top of the PNG.
+// Integer partitions cover every source pixel exactly once, even at 1440p.
+RWStructuredBuffer<uint> Thumbnails;
+[numthreads(8,8,1)]
+void Luminance(uint3 p:SV_DispatchThreadID)
+{
+    if(p.x>=80||p.y>=180)return;
+    uint w,h;
+    CurrentFrame.GetDimensions(w,h);
+    uint baseX=p.x*4;
+    uint beginY=p.y*h/180,endY=(p.y+1)*h/180;
+    uint word=0;
+    [unroll]for(uint i=0;i<4;i++){
+        uint beginX=(baseX+i)*w/320,endX=(baseX+i+1)*w/320;
+        uint total=0;
+        [loop]for(uint y=beginY;y<endY;y++){
+            [loop]for(uint x=beginX;x<endX;x++){
+                // The study's D3D11 target starts at the bottom of the PNG.
+                // Reverse source samples, not bins (e.g. 396 rows / 180).
+                uint3 c=Encode(CurrentFrame.Load(int3(x,h-1-y,0)).rgb);
+                total+=54*c.r+183*c.g+19*c.b;
+            }
+        }
+        uint n=(endX-beginX)*(endY-beginY)*256;
+        word|=((total+n/2)/max(1u,n))<<(8*i);
+    }
+    Thumbnails[p.y*80+p.x]=word;
+}
+[numthreads(16,16,1)]
+void Scan(uint3 p:SV_DispatchThreadID, uint3 g:SV_GroupID, uint i:SV_GroupIndex)
+{
+    uint w,h;
+    CurrentFrame.GetDimensions(w,h);
+    bool valid=p.x<w&&p.y<h;
+    uint4 dif=0,mov=0,img=0,flash=0,tint=0;
+    if(valid){
+        uint3 a=Encode(CurrentFrame.Load(int3(p.xy,0)).rgb);
+        uint3 b=Encode(ControlFrame.Load(int3(p.xy,0)).rgb);
+        uint3 c=Encode(BeforeFrame.Load(int3(p.xy,0)).rgb);
+        uint delta=Span(a,b),jump=Span(a,c);
+        dif=uint4(delta>10?1:0,delta>32?1:0,delta,delta);
+        mov=uint4(jump>10?1:0,jump>32?1:0,jump,jump);
+        uint y=(54*a.r+183*a.g+19*a.b+128)/256;
+        img=uint4(y,y<3?1:0,y>252?1:0,(a.r>246&&a.b>246&&a.g<10)?1:0);
+        // Repeat the historical opening/foliage tests at source resolution.
+        // Report colour separately from true paired changes near vegetation.
+        uint refY=(54*b.r+183*b.g+19*b.b+128)/256;
+        bool green=a.g>58&&a.g>=a.b+16&&a.g>=a.r+15;
+        tint=uint4(green?1:0,(y>162&&refY<122&&y>refY+65)?1:0,
+                   (refY>162&&y<122&&refY>y+65)?1:0,(green&&delta>10)?1:0);
+        if(InspectPulses!=0){
+            uint px=Pulse(p.xy,uint2(w,h),c);
+            flash=uint4(px>10?1:0,px>32?1:0,px,px);
+        }
+    }
+    pairCounts[i]=dif; motionCounts[i]=mov; imageCounts[i]=img;pulseCounts[i]=flash;
+    tintCounts[i]=tint;
+    [unroll] for(uint span=128;span>=1;span>>=1){
+        GroupMemoryBarrierWithGroupSync();
+        if(i<span){
+            uint4 d=pairCounts[i+span],m=motionCounts[i+span];
+            dif.xyz+=d.xyz; dif.w=max(dif.w,d.w);
+            mov.xyz+=m.xyz; mov.w=max(mov.w,m.w);
+            img+=imageCounts[i+span];
+            tint+=tintCounts[i+span];tintCounts[i]=tint;
+            uint4 f=pulseCounts[i+span];
+            flash.xyz+=f.xyz;flash.w=max(flash.w,f.w);
+            pulseCounts[i]=flash;
+            pairCounts[i]=dif; motionCounts[i]=mov; imageCounts[i]=img;
+        }
+    }
+    if(i==0){
+        uint k=5*(g.y*((w+15)/16)+g.x);
+        Metrics[k]=dif;
+        Metrics[k+1]=mov;
+        Metrics[k+2]=img;
+        Metrics[k+3]=flash;
+        Metrics[k+4]=tint;
+    }
+}
+
+// Pixel centres and eye depth follow IslandTemporal. The movement of a
+// static point is known even during a simultaneous camera turn and zoom.
+// Compare both directions. A point seen against *nearer* geometry in the
+// other frame is occluded normally, not sudden missing geometry.
+Texture2D<float> NewEyeDepth;
+Texture2D<float> OldEyeDepth;
+float4 SurveyLens,SurveyLast; // (m00,m11,m02,m12), including sample offset
+float4 SurveySize;            // width, height, near, far
+float4x4 LastFromNew,NewFromLast;
+RWStructuredBuffer<uint4> Matches;
+
+bool ProjectOther(uint2 p,float z,float4 lens,float4 dest,float4x4 pose,
+                  out int2 pixel,out float expected)
+{
+    pixel=0;
+    expected=0;
+    if(!(z>=SurveySize.z && z<SurveySize.w*.999))return false;
+    float2 xy=(((float2(p)+.5)/SurveySize.xy)*2.-1.+lens.zw)/lens.xy;
+    float3 other=mul(pose,float4(float3(xy,1.)*z,1.)).xyz;
+    if(!(other.z>=SurveySize.z && other.z<SurveySize.w*.999))return false;
+    float2 uv=(other.xy/other.z*dest.xy-dest.zw+1.)*(.5*SurveySize.xy);
+    if(any(uv<1.)||any(uv>=SurveySize.xy-1.))return false;
+    pixel=int2(uv);
+    expected=other.z;
+    return true;
+}
+
+float2 Neighbours(Texture2D<float> source,int2 p)
+{
+    float lo=1e8,hi=0.;
+    [unroll]for(int y=-1;y<=1;y++)[unroll]for(int x=-1;x<=1;x++){
+        float z=source.Load(int3(p+int2(x,y),0));
+        lo=min(lo,z);
+        hi=max(hi,z);
+    }
+    return float2(lo,hi);
+}
+
+// A (oldest), B (previous), C (now). Count an appearance at B against
+// BOTH surrounding views, a loss seen at the same surface in A and C,
+// and a colour excursion at B independently of the raw camera movement.
+Texture2D<float> FirstEyeDepth;
+float4 SurveyFirst;
+float4x4 FirstFromLast,FirstFromNew;
+float InspectMiddle;
+
+bool Supported(Texture2D<float> field,int2 at,float2 range,float z)
+{
+    float tol=.022+.024*z;
+    // The centre must be strictly inside the threshold used for a
+    // visibility loss (.035+.007*z), including the far side of the island.
+    return range.x>=z-tol&&range.y<=z+tol&&abs(field.Load(int3(at,0))-z)<=.016+.005*z;
+}
+
+void IncludeColours(Texture2D<float4> field,int2 at,inout float3 lo,inout float3 hi)
+{
+    [unroll]for(int j=-1;j<=1;j++)[unroll]for(int i=-1;i<=1;i++){
+        float3 c=field.Load(int3(at+int2(i,j),0)).rgb;
+        lo=min(lo,c);hi=max(hi,c);
+    }
+}
+
+[numthreads(16,16,1)]
+void Surfaces(uint2 p:SV_DispatchThreadID,uint2 g:SV_GroupID,uint id:SV_GroupIndex)
+{
+    uint4 paint=0,geometry=0,signs=0,blink=0;
+    if(all(p<(uint2)SurveySize.xy)){
+        int2 at,start;
+        float z,expected;
+        float now=NewEyeDepth.Load(int3(p,0));
+        float last=OldEyeDepth.Load(int3(p,0));
+        if(ProjectOther(p,now,SurveyLens,SurveyLast,LastFromNew,at,z)){
+            float2 prior=Neighbours(OldEyeDepth,at);
+            if(prior.x>z+.035+.007*z){
+                geometry.x=1;
+                if(prior.x>=SurveySize.w*.999)geometry.z=1;
+                // C has a surface missing in B. Did A see that same point?
+                if(InspectMiddle!=0&&ProjectOther(p,now,SurveyLens,SurveyFirst,FirstFromNew,start,expected)){
+                    float2 first=Neighbours(FirstEyeDepth,start);
+                    if(Supported(FirstEyeDepth,start,first,expected))signs.w=1;
+                }
+            }
+            if(Supported(OldEyeDepth,at,prior,z)){
+                float3 lo=1.,hi=0.;
+                IncludeColours(BeforeFrame,at,lo,hi);
+                uint3 s=Encode(CurrentFrame.Load(int3(p,0)).rgb);
+                uint3 b=clamp(s,Encode(lo),Encode(hi));
+                uint span=Span(s,b);
+                paint=uint4(1,span>10?1:0,span>32?1:0,span);
+                int3 d=int3(s)-int3(b);
+                int luma=d.r*54+d.g*183+d.b*19;
+                signs.x=luma>2560?1:0;
+                signs.y=luma< -2560?1:0;
+            }
+        }
+        if(ProjectOther(p,last,SurveyLast,SurveyLens,NewFromLast,at,z)){
+            float2 after=Neighbours(NewEyeDepth,at);
+            if(after.x>z+.035+.007*z){
+                geometry.y=1;
+                if(after.x>=SurveySize.w*.999)geometry.w=1;
+            }
+            if(InspectMiddle!=0&&ProjectOther(p,last,SurveyLast,SurveyFirst,FirstFromLast,start,expected)){
+                float2 first=Neighbours(FirstEyeDepth,start);
+                if(geometry.y!=0&&first.x>expected+.035+.007*expected)signs.z=1;
+                if(Supported(FirstEyeDepth,start,first,expected)&&Supported(NewEyeDepth,at,after,z)){
+                    float3 lo=1.,hi=0.;
+                    IncludeColours(PrecedingFrame,start,lo,hi);
+                    IncludeColours(CurrentFrame,at,lo,hi);
+                    uint3 b=Encode(BeforeFrame.Load(int3(p,0)).rgb);
+                    uint span=Span(b,clamp(b,Encode(lo),Encode(hi)));
+                    blink=uint4(1,span>10?1:0,span>32?1:0,span);
+                }
+            }
+        }
+    }
+    pairCounts[id]=paint;motionCounts[id]=geometry;
+    imageCounts[id]=signs;pulseCounts[id]=blink;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]for(uint skip=128;skip>0;skip>>=1){
+        if(id<skip){
+            paint+=pairCounts[id+skip];geometry+=motionCounts[id+skip];
+            signs+=imageCounts[id+skip];blink+=pulseCounts[id+skip];
+            pairCounts[id]=paint;motionCounts[id]=geometry;
+            imageCounts[id]=signs;pulseCounts[id]=blink;
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(id==0){
+        uint offset=(g.y*(((uint)SurveySize.x+15u)/16u)+g.x)*4u;
+        Matches[offset]=paint;
+        Matches[offset+1]=geometry;
+        Matches[offset+2]=signs;
+        Matches[offset+3]=blink;
+    }
+}
+
+// Fixed viewpoints. Record two complete 16-frame temporal cycles. Four
+// luminance bytes share one word. All accesses to a given pixel belong to
+// the same invocation, including its initial write in each group of four.
+// phase.py uses floor, unlike the rounded decimal in the motion survey.
+RWStructuredBuffer<uint> PhaseHistory;
+RWStructuredBuffer<uint4> PhaseTiles;
+uint CycleFrame;
+[numthreads(16,16,1)]
+void RecordPhase(uint3 p:SV_DispatchThreadID)
+{
+    uint w,h;
+    CurrentFrame.GetDimensions(w,h);
+    if(p.x>=w||p.y>=h)return;
+    uint3 c=Encode(CurrentFrame.Load(int3(p.x,h-1-p.y,0)).rgb);
+    uint value=(54*c.r+183*c.g+19*c.b)>>8;
+    uint loc=(CycleFrame>>2)*w*h+p.y*w+p.x;
+    uint shift=(CycleFrame&3u)*8u;
+    if(shift!=0)value=(value<<shift)|PhaseHistory[loc];
+    PhaseHistory[loc]=value;
+}
+groupshared uint4 cycleA[256], cycleB[256], cycleC[256];
+[numthreads(16,16,1)]
+void InspectCycles(uint3 p:SV_DispatchThreadID, uint3 g:SV_GroupID, uint i:SV_GroupIndex)
+{
+    uint w,h;
+    CurrentFrame.GetDimensions(w,h);
+    uint4 a=0,b=0,c=0;
+    if(p.x<w&&p.y<h){
+        uint id=p.y*w+p.x;
+        uint first[4];
+        uint amp=0,tick=0,lo=255,hi=0,change=0,cycle=0;
+        int prev=0,priorStep=0;
+        [unroll]for(uint page=0;page<8;page++){
+            uint word=PhaseHistory[page*w*h+id];
+            if(page<4)first[page&3u]=word;
+            [unroll]for(uint j=0;j<4;j++){
+                uint time=page*4+j;
+                uint value=(word>>(j*8))&255u;
+                int d=(int)value-prev;
+                lo=min(lo,value);hi=max(hi,value);
+                if(time>0)change+=(uint)abs(d);
+                if(time>=2&&(d>0)!=(priorStep>0)){
+                    uint score=(uint)min(abs(d),abs(priorStep));
+                    if(score>amp){amp=score;tick=time-1;}
+                }
+                priorStep=d;prev=(int)value;
+                if(page>=4){
+                    uint original=(first[page&3u]>>(j*8))&255u;
+                    cycle=max(cycle,max(original,value)-min(original,value));
+                }
+            }
+        }
+        bool repeats=cycle<=2;
+        // Highest amplitude, then first pixel in the tile, then first frame.
+        uint code=amp!=0?(amp<<13)|((255u-i)<<5)|(31u-tick):0u;
+        a=uint4(repeats,hi-lo>32,amp>32,repeats&&hi-lo>32);
+        b=uint4(repeats&&amp>32,repeats&&amp>16,amp>16,change);
+        c=uint4(repeats?code:0,code,hi-lo,cycle);
+    }
+    cycleA[i]=a;cycleB[i]=b;cycleC[i]=c;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]for(uint offset=128;offset>0;offset>>=1){
+        if(i<offset){
+            cycleA[i]+=cycleA[i+offset];
+            cycleB[i]+=cycleB[i+offset];
+            cycleC[i]=max(cycleC[i],cycleC[i+offset]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(i==0){
+        uint address=(g.y*((w+15u)/16u)+g.x)*3u;
+        PhaseTiles[address]=cycleA[0];
+        PhaseTiles[address+1]=cycleB[0];
+        PhaseTiles[address+2]=cycleC[0];
+    }
+}
+
+// Exchange the same two sRGB thresholds as Scan in spatial form. The
+// optional stream is arranged in PNG coordinates, 32 horizontal pixels per
+// pair of words. Skip the pass on frames with no differences over 10.
+RWStructuredBuffer<uint2> MaskWords;
+groupshared uint2 PackedRow[256];
+[numthreads(32,8,1)]
+void RecordMask(uint3 p:SV_DispatchThreadID, uint i:SV_GroupIndex)
+{
+    uint w,h;
+    CurrentFrame.GetDimensions(w,h);
+    uint2 bits=0;
+    if(p.x<w&&p.y<h){
+        int3 uv=int3(p.x,h-1-p.y,0);
+        uint d=Span(Encode(CurrentFrame.Load(uv).rgb),Encode(ControlFrame.Load(uv).rgb));
+        uint flag=1u<<(p.x&31u);
+        bits=uint2(d>10?flag:0u,d>32?flag:0u);
+    }
+    PackedRow[i]=bits;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]for(uint offset=16;offset>0;offset>>=1){
+        if((i&31u)<offset)PackedRow[i]|=PackedRow[i+offset];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if((i&31u)==0&&p.y<h)MaskWords[p.y*((w+31u)>>5)+(p.x>>5)]=PackedRow[i];
+}
+

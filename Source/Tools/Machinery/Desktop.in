@@ -1,0 +1,378 @@
+    // Dimensions in the survey basis. The assembly fit checks these against
+    // the independently generated Windows drawing before packing the player.
+    public const float CarHalf=1.7225f, CarRear=39.913f, CarFront=43.169f;
+    public const float ShutterWidth=2.652f, ShutterTravel=1.334f;
+    public const float LiftSeconds=20f, LiftRatedSpeed=1f;
+    // Integral of a smoothstep velocity ramp. Two half-area ramps cost
+    // exactly one ramp in cruise time. Evaluate from the nearer landing
+    // to keep the last millimetres monotone in both directions.
+    const double LiftRamp=LiftSeconds-((double)Upper-Lower)/LiftRatedSpeed;
+    double rideTime;
+    float LiftPosition()
+    {
+        if(rideTime>=LiftSeconds){liftSpeed=0;return sendY;}
+        bool first=rideTime<=LiftSeconds*.5;
+        double t=first?rideTime:LiftSeconds-rideTime;
+        double f=t<LiftRamp?t/LiftRamp:1;
+        double distance=LiftRatedSpeed*(t<LiftRamp
+            ?LiftRamp*f*f*f*(1-.5*f):t-LiftRamp*.5);
+        int sign=sendY>fromY?1:-1;
+        liftSpeed=(float)(sign*LiftRatedSpeed*f*f*(3-2*f));
+        return (float)(first?fromY+sign*distance:sendY-sign*distance);
+    }
+    internal static bool OnCar(float x,float y,float axial,float height)
+        =>x>=CarRear && x<CarFront && Mathf.Abs(axial)<CarHalf &&
+          y>=height-.299f && y<height+3.917f;
+
+    // The editor fits the original wheel patterns to the fixed supports.
+    // The unassembled authoring preview and test fixture still use the
+    // original local pivots. The shipped player has one row per bearing.
+    public float[] spindlePhase,spindleRate;
+    void TurnMill()
+    {
+        float d=liftHeight-Upper;
+        if(spindleRate!=null && spindleRate.Length==clockHands.Length){
+            for(int i=0;i<clockHands.Length;i++)
+                clockHands[i].localRotation=Spin(spindlePhase[i]+d*spindleRate[i]);
+            return;
+        }
+        for(int i=0;i<8;i++){
+            float k=d*escapement[i];
+            clockHands[i].localRotation=Spin(k);
+            clockHands[8+i].localRotation=Spin(-k*idler[i]);
+        }
+    }
+
+    // The lift is independent of the portcullis. The rack and all driven
+    // wheels use metres, never time; only the motor law is retimed.
+    public const float GateStroke=3.956f, GateUp=40f, GateDown=36f;
+    const float Ramp=.16f;
+    // Local force from the moving rack. Only accepted travel can cross a
+    // tooth. A blocked descent brakes once and releases the motor hum.
+    // Rendering, listener and diagnostic replay all sample this one source.
+    internal float GateLoad {get;private set;}
+    internal float GateEnergy {get;private set;}
+    internal float RackPitch=>rack!=null && rack.Length>=9 ? Mathf.Max(.005f,Mathf.PI*rack[2]) : .1432566f;
+    internal int ToothAt(float metres)=>Mathf.FloorToInt(metres/RackPitch+.5f);
+    internal bool RackActive=>gateDirection!=0 || gateShock!=0 || GateEnergy>0;
+    int gateDirection;
+    double motorSeconds;
+    float gateShock,shockTime,gearRate;
+    void ResetRackResponse()
+    {
+        gateDirection=0;
+        motorSeconds=0;
+        GateLoad=GateEnergy=gateShock=shockTime=gearRate=0;
+    }
+    void StepRackResponse(float elapsed,float from,float before)
+    {
+        int dir=gateFraction>from?1:gateFraction<from?-1:0;
+        if(dir==0 && !RackActive)return;
+        float speed=GateLoadSpeed;
+        float age=gateTarget>.5f?gateFraction:1-gateFraction;
+        float speedRoot=Mathf.Sqrt(speed);
+        GateLoad=dir==0?0:(.10f+.90f*Smooth(.006f,.086f,age))*(.61f+.39f*speedRoot);
+        float impulse=0;
+        if(dir!=gateDirection)
+        {
+            if(dir!=0){
+                // Take up slack or re-engage after a hold.
+                impulse=dir*(from==0||from==1?.82f:.48f);
+            }else{
+                // A latch at the top and a heavier foot against the lower sill.
+                impulse=-gateDirection*(gateFraction==gateTarget?(gateFraction==0?1.38f:1.12f):.49f);
+            }
+            gateDirection=dir;
+        }
+        if(dir!=0 && ToothAt(before*GateStroke)!=ToothAt(gate*GateStroke))
+            impulse=dir*(.38f+.29f*speed);
+        if(impulse!=0){gateShock=impulse;shockTime=0;}
+        if(gateShock!=0 && (shockTime+=elapsed)>.86f)gateShock=0;
+        GateEnergy+=(GateLoad-GateEnergy)*(1-(float)System.Math.Exp(-elapsed*(dir==0?14:15)));
+        if(dir==0 && GateEnergy<.0001f)GateEnergy=0;
+        if(dir!=0)gearRate=.70f+.30f*speedRoot;
+        motorSeconds+=elapsed*gearRate;
+        if(!RackActive)ResetRackResponse();
+    }
+
+    // Crosswise buzz, vertical drive and a damped contact pulse. The
+    // clock follows motor speed; impulses are locked to the actual teeth.
+    internal Vector3 RackForce(float delay)
+    {
+        if(!RackActive)return Vector3.zero;
+        double t=(motorSeconds-delay*gearRate)*(2*System.Math.PI);
+        float side=(float)System.Math.Sin(t*5.637);
+        float heave=(float)(.78*System.Math.Sin(t*8.77)+.22*System.Math.Sin(t*14.802));
+        float a=shockTime-delay;
+        float knock=gateShock!=0 && a>0?gateShock*Mathf.Sin(65.3f*a)*(float)System.Math.Exp(-13.6f*a):0;
+        return new Vector3(GateEnergy*side,GateEnergy*heave,knock);
+    }
+
+    double gateClock;
+    internal bool GateHeld {get;private set;}
+    static float GatePosition(float u)
+    {
+        // Integrate 2t - t² over each ramp. Constant flank speed between
+        // ramps, continuous velocity and zero acceleration at both joins.
+        float edge=Mathf.Min(u,1f-u);
+        float t=edge/Ramp;
+        float y=(edge<Ramp?edge*t*(1f-t/3f):edge-Ramp/3f)/(1f-2f*Ramp/3f);
+        return u<=.5f?y:1f-y;
+    }
+    internal float GateLoadSpeed
+    {
+        get {
+            float t=Mathf.Clamp01(Mathf.Min(gateFraction,1f-gateFraction)/Ramp);
+            return t*(2f-t);
+        }
+    }
+    bool TurnRack(float dt)
+    {
+        // Keep the fractional substep. Thousands of 120/240 Hz additions
+        // to a float would otherwise shift the physical stop and the cue.
+        if((float)gateClock!=gateFraction)gateClock=gateFraction;
+        double next=gateClock+(gateTarget>.5f?(double)dt/GateUp:-(double)dt/GateDown);
+        if(gateTarget>.5f ? next>1-.00001 : next<.00001)next=gateTarget;
+        float u=(float)next;
+        GateHeld=u<gateFraction && actor.y<Lower+gate*GateStroke+6.48f &&
+                 Mathf.Abs(actor.z-GateZ)<.872f && Mathf.Abs(actor.x-HubX)<2.616f &&
+                 actor.y+actorHeight+.121f>Lower+GatePosition(u)*GateStroke;
+        if(GateHeld)return false;
+        gateClock=next;
+        gateFraction=u;
+        return true;
+    }
+
+// The lift car carries its own shutter. Once closed, its local shape
+    // stays fixed for the entire trip. Avoid dirtying static landing shapes
+    // or the gate and its neighbouring cupboards while only one is moving.
+    readonly float[] shownShutter={-1,-1,-1};
+    float shownHeight=0,shownSafe=-1,shownAid=-1,shownGate=-1;
+
+    // Read-only probes for same-frame input checks in the Windows player.
+    // The portcullis uses gateTarget directly, not slot 10 in this table.
+    internal float ReviewGoal(int channel)=>goals[channel];
+    internal bool ReviewCarOpen=>carOpen;
+    internal int ReviewCabin=>focus=="leaf" && selected>=0?LeafId():-1;
+
+    // The two landing doors and the car shutter form the lift interlock.
+    // The maintenance cover has an independent handle. Compare the next
+    // swept section to the actual capsule, not to the entire car volume.
+    // (x,z) below are the shaft's authored coordinates.
+    float LidGap(float position)
+    {
+        float angle=1.451f*Glide(position),co=Mathf.Cos(angle),si=Mathf.Sin(angle);
+        float u=.445f-(actor.z-ShaftZ);
+        float bottom=actor.y+actorRadius-liftHeight-2.285f;
+        float top=bottom+actorHeight-2f*actorRadius;
+        float v=Mathf.Clamp(u*si/co,bottom,top);
+        float along=Mathf.Clamp(u*co+v*si,-.001f,.891f);
+        float across=Mathf.Max(0,Mathf.Abs(actor.x-41.512f)-.4715f);
+        float dx=u-along*co,dy=Mathf.Clamp(along*si,bottom,top)-along*si;
+        return dx*dx+dy*dy+across*across;
+    }
+    bool CoverClear(float next)
+    {
+        if(actor.y+actorHeight<liftHeight+2.22f || actor.y>liftHeight+3.23f ||
+            Mathf.Abs(actor.x-41.512f)>.85f || Mathf.Abs(actor.z-ShaftZ)>.84f)return true;
+        float r=actorRadius+.0415f;
+        float gap=LidGap(next);
+        return gap>=r*r || gap>LidGap(lid);
+    }
+    bool CanTurnCover()=>CoverClear(Mathf.MoveTowards(lid,1f-goals[7],.021f));
+    bool CarCarries()
+    {
+        if(actorLocked || !InCab())return false;
+        // Air inside the cab continues to travel with it. Above the opening
+        // a flyer belongs to the shaft, not to a tall phantom passenger box.
+        if(flying)return head.y<liftHeight+2.206f && head.y>=liftHeight;
+        return actor.y<liftHeight+2.275f || onFloor;
+    }
+
+    static bool RetiredSwitch(string key)=>key=="gate" || key=="watch" || key=="exchange";
+    // Same stops, clearances and direction lock as Press and CallLift. A
+    // retired pin, a blocked action and a plain hinged door have no glyph.
+    internal bool HasKey()
+    {
+        if(pinched || string.IsNullOrEmpty(focus))return false;
+        switch(focus) {
+            case "remote":return !busy;
+            case "hatch":return HatchClear();
+            case "upper":case "lower":case "ride":return liftMode==0 && SillClear();
+            case "lid":return CanTurnCover();
+            case "vent":return !InGrille();
+            case "safe":return goals[8]>.5f || !InSafePath();
+            case "aid":case "sluice":return true;
+            default:return false;
+        }
+    }
+    internal Vector3 KeyPoint=>selected<0?Vector3.zero:marks[selected].TransformPoint(markPoint[selected]);
+    internal bool RequestGate(bool open)
+    {
+        if(gateFraction!=gateTarget || gateTarget==(open?1f:0f))return false;
+        gateTarget=open?1f:0f;
+        return true;
+    }
+
+    // The desk and book use the same immutable title table. At 120 Hz
+    // most samples have the same station, destination and displayed percent.
+    // Every other cue (including a held transfer) remains instantaneous.
+    int cueStation=-1,cueTarget=-1,cuePercent=-2;
+    string deskText;
+    string DisplayCue()
+    {
+        if(focus!="remote" || pinched)return Cue();
+        int value=busy?Mathf.FloorToInt(motionProgress*100f):-1;
+        if(cueStation!=currentPlatform || cueTarget!=targetPlatform || cuePercent!=value)
+        {
+            deskText=Cue();
+            cueStation=currentPlatform;
+            cueTarget=targetPlatform;
+            cuePercent=value;
+        }
+        return deskText;
+    }
+
+    // The loaded disk takes tension before the first shunt, then again
+    // at each loaded lift or under a nearby rider (Depths/resonance.gd).
+    // Only mesh leaves consume this displacement. The carriage, the rider
+    // and the fitted collision shapes all stay on the unmodified trajectory.
+    public int DeflectedBed {get;private set;}=-1;
+    public float Deflection {get;private set;}
+    int lastSegment=-1;
+    bool movingLastStep,heldLastStep;
+    float amplitude,phase;
+    void Impulse(int platform,float weight)
+    {
+        DeflectedBed=platform;
+        phase=0;
+        amplitude=weight;
+    }
+    void Vibrate(float dt)
+    {
+        if(busy && !pinched)
+        {
+            if(!movingLastStep)Impulse(currentPlatform,1f);
+            else if((motionIndex!=lastSegment || heldLastStep) && movingPlatform>=0 &&
+                    (carrying || (platePosition-actor).sqrMagnitude<4.37f*4.37f))
+                Impulse(movingPlatform,.697f);
+        }
+        movingLastStep=busy;
+        heldLastStep=pinched;
+        lastSegment=motionIndex;
+        if(amplitude==0)return;
+        phase+=dt;
+        amplitude*=(float)System.Math.Exp(-6.51f*dt);
+        if(amplitude<.0002f)
+        {
+            amplitude=Deflection=0;
+            DeflectedBed=-1;
+        }
+        else Deflection=.0068f*amplitude*Mathf.Sin(phase*58f);
+    }
+    public void Step(float dt,Vector3 feet,Vector3 eye,Vector3 look,float height,float radius)
+    {
+        float fire=cabinDoors[0],water=cabinDoors[1],earth=cabinDoors[2],deck=hatch;
+        float cage=liftHeight,shutter=cabDoor,cap=lid,ward=surgery,seal=vaultLeaf,vent=louvre;
+        float box=safe,cupboard=aid,lockY=gate,drain=sluice,elapsed=motionT;
+        bool first=!initialized;
+        float from=gateFraction;
+        Integrate(dt,feet,eye,look,height,radius);
+        if(dt>0)StepRackResponse(Mathf.Min(dt,.32f),from,lockY);
+        if(dt>0)Vibrate(Mathf.Min(dt,.32f));
+        // Multiple player steps can run before the next FixedUpdate.
+        // Carry() synchronizes a passenger together with the rig. Also
+        // publish a moving door or a passing truck to a stationary observer.
+        if(rideDelta.sqrMagnitude<=1e-15f && (first || motionT!=elapsed ||
+            cage!=liftHeight || shutter!=cabDoor || cap!=lid || ward!=surgery || seal!=vaultLeaf ||
+            vent!=louvre || box!=safe || cupboard!=aid || lockY!=gate || drain!=sluice ||
+            fire!=cabinDoors[0] || water!=cabinDoors[1] || earth!=cabinDoors[2] || deck!=hatch))
+            Physics.SyncTransforms();
+    }
+
+    // The listener is optional. A deliberate study warp has no mechanical
+    // travel and must not produce a false impulse on the next audio update.
+    internal System.Action<WIMachinery> ResetStudySound;
+
+    // Explicit camera-deck setup only. Called before a reference view, never
+    // by the explorer controls. Each record starts from a complete parked pose.
+    public void StudyPose(string opts)
+    {
+        InitializeMotion();
+        var tags=(opts??"").Split((char[])null,System.StringSplitOptions.RemoveEmptyEntries);
+        bool Has(string key)=>System.Array.IndexOf(tags,key)>=0;
+        float Open(string key)=>Has(key)?1f:0f;
+        var leaves=Open("doors");
+        for(int i=0;i<3;i++)cabinDoors[i]=goals[i]=leaves;
+        hatch=goals[3]=Open("open");
+        ApplyCabin();
+
+        liftHeight=fromY=sendY=Has("down")?Lower:Upper;
+        liftMode=0;
+        liftSpeed=0;rideTime=0;
+        cabDoor=Open("cab");
+        carOpen=cabDoor>.5f;
+        surgery=goals[4]=Open("Surgery");
+        vaultLeaf=goals[5]=Open("VaultLeaf");
+        louvre=goals[6]=Open("vent");
+        lid=goals[7]=Open("lid");
+        ApplyCage();
+        ApplyLiftFit();
+
+        safe=goals[8]=Open("safe");
+        aid=goals[9]=Open("aid");
+        gateFraction=gateTarget=Open("lock");
+        gateClock=gateFraction;GateHeld=false;
+        ResetRackResponse();
+        ApplyCold();
+        sluice=goals[11]=Open("sluice");
+        rig[R_DrainDoor].localRotation=Yaw(-1.365f*sluice);
+
+        int home=System.Array.IndexOf(platformKeys,"Sundial");
+        int chair=System.Array.IndexOf(platformKeys,"Curule");
+        int station=Has("seat")?chair:home;
+        foreach(string token in tags)
+        {
+            int found=System.Array.IndexOf(platformKeys,token);
+            if(found>=0)station=found;
+        }
+        currentPlatform=targetPlatform=station;
+        menuRequested=busy=pinched=carrying=false;
+        movingLastStep=heldLastStep=false;
+        DeflectedBed=lastSegment=-1;
+        Deflection=phase=amplitude=0;
+        focus=prompt="";
+        selected=movingPlatform=-1;
+        rideDelta=ride=Vector3.zero;
+        rideYaw=0;
+        motionIndex=motionCount=moveDirection=0;
+        motionT=motionDuration=motionProgress=motionSpeed=movePhase=turnAngle=0;
+        travelStart=travelEnd=platePosition=Vector3.zero;
+        int reserve=Standby(station);
+        for(int i=0;i<platformKeys.Length;i++)
+        {
+            beds[i].localPosition=Mirror(i==station?hub:(i==reserve?porch:homes[i]));
+            orientation[i]=i==station?Face:parkedTurn[i];
+            if(i!=home)units[i].localRotation=Yaw(orientation[i]);
+        }
+        rig[R_Hoist].localPosition=Mirror(landing-Vector3.up*Sill);
+        iris=0;
+        SetX(rig[R_WestIris],HubX);
+        SetX(rig[R_EastIris],HubX);
+        if(Has("passing") && Choose(station==chair?home:chair))
+        {
+            // The survey advances a real itinerary to 50.5% without contact
+            // tests against the player left over from the preceding view.
+            bool wasLocked=actorLocked;
+            actorLocked=true;
+            TickExchange(.505f*motionDuration);
+            actorLocked=wasLocked;
+        }
+        latch=busy?-.63f:.558f;
+        rig[R_Latch].localRotation=Quaternion.AngleAxis(180f,Vector3.up)*Quaternion.AngleAxis(-latch*RadToDeg,Vector3.right);
+        RefreshDrive(true);
+        movingLastStep=busy;
+        lastSegment=motionIndex;
+        Physics.SyncTransforms();
+        ResetStudySound?.Invoke(this);
+    }

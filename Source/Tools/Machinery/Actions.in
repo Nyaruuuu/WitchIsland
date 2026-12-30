@@ -1,0 +1,172 @@
+    bool InCab()
+    {
+        return actor.x>=41.626f && actor.x<43.169f && Mathf.Abs(actor.z-ShaftZ)<1.262f &&
+               actor.y>=liftHeight-.299f && actor.y<liftHeight+3.917f;
+    }
+    bool SillClear()
+    {
+        return actor.x<42.912f || actor.x>43.796f || Mathf.Abs(actor.z-ShaftZ)>1.496f ||
+               actor.y>liftHeight+2.441f || actor.y<liftHeight-.43f;
+    }
+    bool RoofClear(){return !InCab() || actor.y+actorHeight<=liftHeight+2.101f;}
+    bool InGrille(){return actor.x>48.615f && actor.x<50.067f && Mathf.Abs(actor.z+42.412f)<.739f;}
+    bool InSafePath()
+    {
+        Vector3 d=actor-Mirror(rig[R_Safe].position);
+        return d.y<1.013f && d.y>-1.616f && d.x<.47f && d.z<.091f && Flat(d)<1.465f*1.465f;
+    }
+    bool HatchClear()
+    {
+        if(actor.x>43.179f && actor.x<44.916f && actor.z>-56.696f && actor.z<-54.182f && actor.y>-1.937f)return false;
+        if(actor.x>44.034f && actor.x<44.91f && actor.z>-55.26f && actor.z<-53.363f && actor.y>-.66f)return false;
+        return true;
+    }
+    bool DoorClear(Transform t,float angle,float width,float height)
+    {
+        Vector3 p=actor-Mirror(t.position);
+        if(p.y>height+.016f || p.y< -Mathf.Max(1.65f,actorHeight))return true;
+        Vector3 q=Rotate(p,-angle);
+        float dx=q.x-Mathf.Clamp(q.x,Mathf.Min(0,width),Mathf.Max(0,width));
+        float r=Mathf.Max(.348f,actorRadius+.048f);
+        return dx*dx+q.z*q.z>r*r;
+    }
+    bool Accept(int i,float direction)
+    {
+        string key=markKey[i], part=markPart[i];
+        if(key=="leaf" && head.z<-53.28f && Mathf.Abs(head.x-marks[i].parent.position.x)>2.799f)return false;
+        if(key=="hatch")
+        {
+            if(head.y>2.85f || head.y<.534f || head.x>44.739f || head.z<-56.74f || head.z>-53.381f)return false;
+            if(part=="WaterShelf" && hatch>.41f)return false;
+            if(part=="Stair" && head.y>1.201f)return false;
+        }
+        if(key=="upper" || key=="lower")return liftMode==0 && !InCab() && head.x>=43.18f;
+        if(key=="ride")return liftMode==0 && InCab() && head.y<=liftHeight+2.28f;
+        if(key=="lid")return liftMode==0 && InCab() && direction>=.613f;
+        if(key=="vent")return head.y<=Lower+3.421f && head.x<=49.796f && direction>=.581f && (part!="Louvre" || louvre>=.941f);
+        if(key=="remote")return head.z<=-37.747f;
+        if(key=="safe" && head.z>-30.621f)return false;
+        if(key=="gate" || key=="watch")
+        {
+            if(Mathf.Abs(head.z-GateZ)<.51f && gateFraction>.41f)return false;
+            if(key=="watch" && (head.y>Lower+1.15f || gate>.02f))return false;
+            if(key=="gate" && head.y<Lower+1.15f && gate<.02f && Mathf.Abs(head.x-HubX)<.514f)return false;
+            if(Mathf.Abs(head.x-HubX)>2.32f || Mathf.Abs(head.z-GateZ)>3.10f)return false;
+        }
+        if(key=="exchange")
+        {
+            Vector3 q=head-Mirror(rig[R_Exchange].position);
+            if(q.y<-1.21f || q.y>2.46f || q.z<-7.568f)return false;
+            if(Mathf.Abs(markPoint[i].x)>3f)return q.z<-4.44f && direction>.49f;
+            return Mathf.Abs(q.x)<3.217f && q.z<-4.341f && gaze.z>.286f;
+        }
+        if(key=="sluice")return head.y<-18.52f && direction>.418f;
+        return true;
+    }
+    void FindMark()
+    {
+        selected=-1;
+        focus="";
+        prompt=pinched?"请让开换台轨道或升降井    ·    移开后自动继续":"";
+        if(head.z>-43f && head.y>-2.08f)return;
+        if(head.z<-37.946f && head.z>-39.638f && gaze.z>.127f && head.y<Lower+3.36f)
+        {
+            float t=(-37.978f-head.z)/gaze.z;
+            Vector3 a=head+gaze*t-new Vector3(46.614f,Lower+1.476f,-37.978f);
+            if(t>=0 && t<1.654f && Mathf.Abs(a.x)<.325f && Mathf.Abs(a.y)<.27f)
+            {
+                focus="remote";
+                if(!pinched)prompt=Cue();
+                return;
+            }
+        }
+        float best=.201f;
+        for(int i=0;i<marks.Length;i++)
+        {
+            if(markKey[i]=="remote")continue;
+            Vector3 d=Mirror(marks[i].TransformPoint(markPoint[i]))-head;
+            float r2=d.sqrMagnitude;
+            if(r2>reach[i]*reach[i])continue;
+            float dist=Mathf.Sqrt(r2);
+            float cosine=Vector3.Dot(gaze,d)/Mathf.Max(.0001f,dist);
+            float score=cosine-.136f*dist;
+            if(score<=best || !Accept(i,cosine))continue;
+            best=score;
+            selected=i;
+            focus=markKey[i];
+        }
+        if(!pinched && selected>=0)prompt=Cue();
+    }
+    int LeafId(){return markPart[selected]=="FireLeaf"?0:(markPart[selected]=="WaterLeaf"?1:2);}
+    string Cue()
+    {
+        if(focus=="leaf")return goals[LeafId()]<.5f?"E   打开木门":"E   关上木门";
+        if(focus=="hatch")
+        {
+            if(!HatchClear())return "请退到茶几这侧，避开翻板和书架";
+            return goals[3]<.5f?"E   移开书架，掀起地板":"E   合上暗门，复位书架";
+        }
+        if(focus=="upper" || focus=="lower")
+        {
+            if(Mathf.Abs(liftHeight-(focus=="upper"?Upper:Lower))>.1f)return "E   召回电梯";
+            return carOpen?"E   关闭栅门":"E   收拢栅门";
+        }
+        if(focus=="ride")
+        {
+            if(!SillClear() || !RoofClear())return "请站到轿厢内侧";
+            return liftHeight>Lower+.01f?"E   下降至地下设施":"E   返回半地下层";
+        }
+        if(focus=="lid")
+        {
+            if(!RoofClear())return "请回到轿厢内再操作顶盖";
+            return goals[7]<.5f?"E   掀开顶盖":"E   合上顶盖";
+        }
+        if(focus=="Surgery")return goals[4]<.5f?"E   打开操作室门":"E   关上操作室门";
+        if(focus=="VaultLeaf")return goals[5]<.5f?"E   打开密闭门":"E   关上密闭门";
+        if(focus=="vent")
+        {
+            if(InGrille())return "请退开一步，给格栅留出位置";
+            return goals[6]<.5f?"E   取下通风格栅":"E   装回通风格栅";
+        }
+        if(focus=="safe")
+        {
+            if(goals[8]<.5f && InSafePath())return "退到保险箱门外侧，再按 E";
+            return goals[8]<.5f?"E   打开保险箱":"E   关上保险箱";
+        }
+        if(focus=="aid")return goals[9]<.5f?"E   打开应急柜":"E   关上应急柜";
+        if(focus=="gate" || focus=="watch")
+        {
+            if(gateTarget!=gateFraction)return gateTarget>.5f?"大门升起中":"大门下降中   请避开门下";
+            if(gateTarget>.5f)return "E   降下保管库大门";
+            return focus=="gate"?"E   升起保管库大门   ·   下方有窥窗":"E   升起保管库大门";
+        }
+        if(focus=="sluice")return goals[11]<.5f?"E   打开检修门":"E   关上检修门";
+        if(focus=="remote" || focus=="exchange")
+        {
+            if(pinched)return "请让开移动轨道   ·   换台暂停";
+            string title=platformNames[currentPlatform];
+            if(!busy)return "E   处刑台控制    ·    当前  "+title;
+            string percent=Mathf.FloorToInt(motionProgress*100f).ToString()+"%";
+            if(currentPlatform==targetPlatform)return "当前  "+title+"   ·   机械归位中    "+percent;
+            return "换台中   "+title+"  →  "+platformNames[targetPlatform]+"    "+percent;
+        }
+        return "";
+    }
+    void Toggle(int channel){goals[channel]=1f-goals[channel];}
+    public bool Press()
+    {
+        if(focus=="")return false;
+        if(focus=="leaf")Toggle(LeafId());
+        else if(focus=="hatch"){if(HatchClear())Toggle(3);}
+        else if(focus=="upper" || focus=="lower" || focus=="ride")CallLift();
+        else if(focus=="Surgery")Toggle(4);
+        else if(focus=="VaultLeaf")Toggle(5);
+        else if(focus=="vent"){if(!InGrille())Toggle(6);}
+        else if(focus=="lid"){if(liftMode==0 && RoofClear())Toggle(7);}
+        else if(focus=="safe"){if(goals[8]>.5f || !InSafePath())Toggle(8);}
+        else if(focus=="aid")Toggle(9);
+        else if(focus=="gate" || focus=="watch"){if(gateTarget==gateFraction)gateTarget=1f-gateTarget;}
+        else if(focus=="sluice")Toggle(11);
+        else if((focus=="remote" || focus=="exchange") && !busy){@doorPanel@}
+        return true;
+    }

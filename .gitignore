@@ -1,0 +1,31 @@
+# Local copies of the full project and the player
+/Unity6/
+/Windows/
+/Releases/
+/Dist/
+/_work/
+
+# Local editor and build output
+.vs/
+.vscode/
+.idea/
+Library/
+Temp/
+Logs/
+obj/
+UserSettings/
+MemoryCaptures/
+Recordings/
+__pycache__/
+*.pyc
+*.pdb
+*.csproj
+*.sln
+*.user
+*.zip
+*.7z
+*.7z.[0-9][0-9][0-9]
+*.tmp
+*.bak
+Thumbs.db
+.DS_Store

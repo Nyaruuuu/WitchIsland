@@ -1,0 +1,235 @@
+    // One physical carrier and one transverse aisle. Empty journeys are
+    // explicit and occupy the same queue as loaded transfers.
+    bool driveDirty;
+    int Standby(int key){return key!=2?2:1;}
+    Vector3 Dock(int key){return homes[key].y>lowerDock.y+1f?landing:lowerDock;}
+    float TravelRatio(float t,float edge)
+    {
+        if(t<edge)return .5f*t*t/edge/(1f-edge);
+        if(t>1f-edge)return 1f-.5f*(1f-t)*(1f-t)/edge/(1f-edge);
+        return (t-edge*.5f)/(1f-edge);
+    }
+    float ShortAngle(float a,float b)
+    {
+        return Mathf.Repeat(b-a+Mathf.PI,Tau)-Mathf.PI;
+    }
+    void AddMove(int key,Vector3 a,Vector3 b,bool rise)
+    {
+        if((a-b).sqrMagnitude<.000001f)return;
+        int j=motionCount++;
+        bool vertical=Mathf.Abs(a.y-b.y)>.01f;
+        bool docking=a==porch || b==porch;
+        float speed=vertical?(key<0?6.92f:5.89f):(Mathf.Abs(a.x-b.x)>14f?4.93f:3.93f);
+        if(docking)speed=2.36f;
+        float scale=vertical?(key<0?1.21f:1.33f):(docking?1.31f:1.25f);
+        float cruise=Vector3.Distance(a,b)/speed;
+        float edge=Mathf.Clamp(.228f*cruise,.383f,.91f);
+        float initial=key<0?0:parkedTurn[key];
+        id[j]=key;origin[j]=a;destination[j]=b;carry[j]=rise;
+        started[j]=motionDuration;
+        length[j]=(cruise+edge)*scale;
+        ramp[j]=edge*scale/length[j];
+        turnStart[j]=a==hub?Face:initial;
+        turnEnd[j]=b==hub?Face:initial;
+        motionDuration+=length[j];
+    }
+    void Siding(int key,bool incoming)
+    {
+        Vector3 home=homes[key], middle=Dock(key);
+        Vector3 wagon=new Vector3(home.x,middle.y,middle.z);
+        if(incoming){AddMove(key,home,wagon,false);AddMove(key,wagon,middle,false);}
+        else{AddMove(key,middle,wagon,false);AddMove(key,wagon,home,false);}
+    }
+    public bool Choose(int index)
+    {
+        if(busy || index==currentPlatform || index<0 || index>=14)return false;
+        InitializeMotion();
+        menuRequested=false;
+        int old=currentPlatform, leave=Standby(old), arrive=Standby(index);
+        motionIndex=0; motionCount=0;
+        motionT=0;motionDuration=0;motionSpeed=0;motionProgress=0;
+        AddMove(leave,porch,landing,false);
+        Siding(leave,false);
+        AddMove(-1,landing,hub,true);
+        AddMove(old,hub,Dock(old),true);
+        Siding(old,false);
+        AddMove(-1,Dock(old),Dock(index),true);
+        Siding(index,true);
+        AddMove(index,Dock(index),hub,true);
+        AddMove(-1,hub,landing,true);
+        Siding(arrive,true);
+        AddMove(arrive,landing,porch,false);
+        targetPlatform=index;
+        busy=true;pinched=false;
+        BeginLeg();
+        RefreshDrive(false);
+        return true;
+    }
+    void BeginLeg()
+    {
+        int j=motionIndex;
+        movingPlatform=id[j];
+        travelStart=origin[j];
+        travelEnd=destination[j];
+        platePosition=travelStart;
+        movePhase=0;
+        carrying=carry[j];
+        moveDirection=Mathf.Abs(travelStart.y-travelEnd.y)>.01f?1:2;
+    }
+    float CapDistance(Vector3 q,float radius,float halfHeight)
+    {
+        float x=Mathf.Max(0,Mathf.Sqrt(Flat(q))-radius);
+        float y=Mathf.Max(0,Mathf.Abs(q.y)-halfHeight);
+        return x*x+y*y;
+    }
+    float HullDistance(int i,Vector3 middle,float halfHeight)
+    {
+        Vector3 d=middle-hullOrigin[i];
+        Vector3 x=hullX[i], y=hullY[i], z=hullZ[i];
+        Vector3 q=new Vector3(Vector3.Dot(x,d),Vector3.Dot(y,d),Vector3.Dot(z,d));
+        Vector4 ext=hullSize[i];
+        if(ext.w>0)return CapDistance(q,ext.w,ext.y+halfHeight);
+        float dx=Mathf.Max(0,Mathf.Abs(q.x)-ext.x-Mathf.Abs(x.y)*halfHeight);
+        float dy=Mathf.Max(0,Mathf.Abs(q.y)-ext.y-Mathf.Abs(y.y)*halfHeight);
+        float dz=Mathf.Max(0,Mathf.Abs(q.z)-ext.z-Mathf.Abs(z.y)*halfHeight);
+        return dx*dx+dy*dy+dz*dz;
+    }
+    bool HitsPlate(int key,Vector3 prior,Vector3 near,float angle)
+    {
+        float hh=actorHeight*.5f-actorRadius;
+        float r2=(actorRadius+.008f)*(actorRadius+.008f);
+        Vector3 offset=Vector3.up*(actorHeight*.5f);
+        Vector3 start=prior+offset, end=near+offset;
+        Vector3 a=start,b=end;
+        if(key!=0)
+        {
+            a=Rotate(start-assemblyOrigin[key],-orientation[key]);
+            b=Rotate(end-assemblyOrigin[key],-angle);
+        }
+        int stop=hullStart[key+1];
+        for(int i=hullStart[key];i<stop;i++)
+        {
+            float distance=HullDistance(i,hullSpin[i]?b:end,hh);
+            if(distance<r2 && distance<HullDistance(i,hullSpin[i]?a:start,hh))return true;
+        }
+        return false;
+    }
+    bool IrisClosing(float top)
+    {
+        if(actor.y>-6.252f || actor.y+actorHeight<-6.735f)return false;
+        float next=Smooth(-12.29f,-7.216f,top)*4.318f;
+        return next<iris-.000001f && Mathf.Abs(actor.x-HubX)+actorRadius+.023f>next && Flat(actor-hub)<18.33f;
+    }
+    bool IsRider(int key,Vector3 offset)
+    {
+        if(flying || Flat(offset)>17.2f)return false;
+        if(key==5)return offset.y>-.16f && offset.y<.88f;
+        return offset.y>.268f && offset.y<Mathf.Max(2.03f,heights[key]+.032f) && (offset.y<1.69f || onFloor);
+    }
+    bool Advance(float t)
+    {
+        int j=motionIndex, key=id[j];
+        bool empty=key<0;
+        float x=TravelRatio(Mathf.Clamp01((t-started[j])/length[j]),ramp[j]);
+        Vector3 dest=x<1f?Vector3.Lerp(origin[j],destination[j],x):destination[j];
+        Vector3 old=empty?Mirror(rig[R_Hoist].localPosition)+Vector3.up*Sill:Mirror(beds[key].localPosition);
+        Vector3 delta=dest-old;
+        float spin=0;
+        float angle=turnStart[j]+ShortAngle(turnStart[j],turnEnd[j])*Smooth(.18f,.82f,x);
+        float top=dest.y-Sill+.041f;
+        if(!empty && carry[j])top=dest.y+heights[key];
+        Vector3 before=actor-old, near=actor-dest;
+        float prior=Flat(before), next=Flat(near);
+        bool passenger=false, hoistRider=false;
+        if(!actorLocked)
+        {
+            if(!empty)
+            {
+                passenger=IsRider(key,before);
+                if(passenger && carry[j])
+                {
+                    top=Mathf.Max(top,dest.y+before.y+actorHeight+.27f);
+                    if(key!=0 && prior<15.23f)spin=ShortAngle(orientation[key],angle);
+                }
+            }
+            else
+            {
+                hoistRider=!flying && prior<17.1f && Mathf.Abs(before.y+Sill)<.121f;
+                if(hoistRider)
+                {
+                    if(destination[j]==hub)return false;
+                    top+=actorHeight+.13f;
+                }
+            }
+            if(!passenger && !hoistRider)
+            {
+                if(carry[j] && IrisClosing(top))return false;
+                if(Mathf.Min(next,prior)<19.87f)
+                {
+                    if(carry[j])
+                    {
+                        float hh=actorHeight*.5f-actorRadius+.441f;
+                        Vector3 centre=Vector3.up*(actorHeight*.5f+Sill+.425f);
+                        float gap=CapDistance(near+centre,4.15f,hh);
+                        if(gap<(actorRadius+.012f)*(actorRadius+.012f) && gap<CapDistance(before+centre,4.15f,hh))return false;
+                    }
+                    if(!empty && near.y<heights[key]+.086f && near.y+actorHeight>-Sill-.026f)
+                    {
+                        if(HitsPlate(key,before,near,angle))return false;
+                        if(!carry[j] && next<prior && near.y<-.802f && near.y+actorHeight>-1.664f)return false;
+                    }
+                }
+            }
+            if((passenger || hoistRider) && delta.y>0 && dest.y+before.y+actorHeight>14.93f)return false;
+        }
+        if(!empty)
+        {
+            beds[key].localPosition=Mirror(dest);
+            orientation[key]=angle;
+            if(key!=0)units[key].localRotation=Yaw(angle);
+        }
+        if(carry[j])
+        {
+            rig[R_Hoist].localPosition=Mirror(dest-Vector3.up*Sill);
+            iris=4.318f*Smooth(-12.29f,-7.216f,top);
+            SetX(rig[R_WestIris],HubX-iris);
+            SetX(rig[R_EastIris],HubX+iris);
+        }
+        if(passenger || hoistRider)
+        {
+            if(Mathf.Abs(spin)>.000001f)delta+=Rotate(before,spin)-before;
+            Transport(delta,spin);
+        }
+        if(!empty && destination[j]==hub && t>=started[j]+length[j]-.000001f)currentPlatform=key;
+        movePhase=x;
+        motionSpeed=(dest-old).magnitude/Mathf.Max(.0001f,t-motionT);
+        platePosition=dest;
+        turnAngle=angle;
+        return true;
+    }
+    void TickExchange(float dt)
+    {
+        driveDirty=true;
+        float end=Mathf.Min(motionT+dt,motionDuration);
+        while(motionIndex<motionCount)
+        {
+            float stop=started[motionIndex]+length[motionIndex];
+            float next=Mathf.Min(stop,end);
+            if(!Advance(next)){pinched=true;motionSpeed=0;return;}
+            pinched=false;
+            motionT=next;
+            if(end<stop)break;
+            motionIndex++;
+            if(motionIndex<motionCount)BeginLeg();
+        }
+        motionProgress=Mathf.Clamp01(motionT/motionDuration);
+        if(motionIndex>=motionCount)
+        {
+            currentPlatform=targetPlatform;
+            busy=false;pinched=false;carrying=false;
+            motionProgress=1;
+            movingPlatform=-1;
+            motionSpeed=0;
+            moveDirection=0;
+        }
+    }

@@ -1,0 +1,232 @@
+// Full-resolution BIRP resolve. D3D render textures in this path store the
+// bottom row at v=0. The projection offset moves the sample, never the history.
+#pragma kernel Accumulate
+#pragma target 5.0
+Texture2D<float4> _Image;
+Texture2D<float> _Metres;
+Texture2D<float4> _Memory;
+SamplerState sampler_Memory;
+RWTexture2D<float4> _Output;
+float4 _Dim,_Ray,_OldLens,_Guard,_Axis,_Shift,_Samples;
+float4 _PoolReset;
+int _SealMoving;
+Texture2D<float2> _HingeOwners;
+int _HingeActive;
+float4x4 _HingeBack[100];
+float4x4 _SealLocal,_SealOldView,_SealOldLocal;
+// Surveyed in the pivot frame of H5692. The head rail, sill and jambs
+// are outside the slab. Only the hand wheels protrude beyond the lockwork.
+bool SealPart(float3 p){
+    float2 d=abs(p.xy-float2(.488,1.134));
+    bool panel=p.x>=-.001&&p.x<=1.42&&p.y>.008&&p.y<2.234&&abs(p.z)<.243;
+    bool wheel=dot(d,d)<.147&&abs(p.z)<.449;
+    return panel||wheel;
+}
+float4x4 _ToOld;
+groupshared float3 block[324];
+
+float3 Pack(float3 c){
+    c=clamp(c,0.,65000.);
+    float y=dot(c,float3(.25,.5,.25));
+    return float3(y,(c.r-c.b)*.5,c.g-y)*rcp(.5+y);
+}
+float3 Expand(float3 v){
+    float a=v.x-v.z;
+    return max(0,float3(a+v.y,v.x+v.z,a-v.y))*(.5/max(1.-v.x,.00005));
+}
+// Five-tap bicubic colour history with a point-depth test. The latter does
+// not interpolate across a silhouette. Negative lobes are clamped in YCoCg.
+float3 SampleOld(float2 uv){
+    float2 p=uv*_Dim.xy-.5;
+    float2 f=frac(p);
+    float2 s=f*f;
+    float2 w0=-.5*f+s-.5*s*f;
+    float2 w1=1.-2.5*s+1.5*s*f;
+    float2 w2=.5*f+2.*s-1.5*s*f;
+    float2 w3=.5*s*(f-1.);
+    float2 w12=w1+w2;
+    float2 baseUV=(floor(p)+.5)*_Dim.zw;
+    float2 mid=baseUV+w2/w12*_Dim.zw;
+    float2 lo=baseUV-_Dim.zw, hi=baseUV+2.*_Dim.zw;
+    float3 x=_Memory.SampleLevel(sampler_Memory,mid,0).rgb*(w12.x*w12.y);
+    x+=_Memory.SampleLevel(sampler_Memory,float2(lo.x,mid.y),0).rgb*(w0.x*w12.y);
+    x+=_Memory.SampleLevel(sampler_Memory,float2(hi.x,mid.y),0).rgb*(w3.x*w12.y);
+    x+=_Memory.SampleLevel(sampler_Memory,float2(mid.x,lo.y),0).rgb*(w12.x*w0.y);
+    x+=_Memory.SampleLevel(sampler_Memory,float2(mid.x,hi.y),0).rgb*(w12.x*w3.y);
+    return x*rcp(w12.x+w12.y-w12.x*w12.y);
+}
+[numthreads(16,16,1)]
+void Accumulate(uint3 group:SV_GroupID,uint3 local:SV_GroupThreadID,uint3 id:SV_DispatchThreadID,uint tid:SV_GroupIndex){
+    for(uint i=tid;i<324;i+=256){
+        int2 coord=clamp(int2(group.xy*16+uint2(i%18,i/18))-1,0,(int2)_Dim.xy-1);
+        block[i]=Pack(_Image.Load(int3(coord,0)).rgb);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(any(id.xy>=(uint2)_Dim.xy))return;
+    uint at=local.x+18*local.y+19;
+    float3 c=block[at];
+    float z=_Metres.Load(int3(id.xy,0));
+    float2 uv=(id.xy+.5)*_Dim.zw;
+    float2 ray=((uv-_Samples.xy*_Dim.zw)*2.-1.+_Ray.zw)*_Ray.xy;
+    float3 pointLS=float3(ray,1.)*z;
+    [branch] if(_PoolReset.w>0.){
+        float3 offset=pointLS-_PoolReset.xyz;
+        if(dot(offset,offset)<_PoolReset.w){
+            _Output[id.xy]=float4(Expand(c),z);
+            return;
+        }
+    }
+    float onActor=0.;
+    if(_Guard.w>.5){
+        float3 d=pointLS-_Guard.xyz;
+        float h=clamp(dot(d,_Axis.xyz),.12,1.64);
+        d-=_Axis.xyz*h;
+        onActor=1.-smoothstep(.25,.6,dot(d,d));
+    }
+    // For the sky ignore translation. Near the visitor compensate for body
+    // translation and shorten history for the independently animated cloth.
+    bool sky=z>=_Samples.w*.9999;
+    float3 old=mul(_ToOld,float4(pointLS-_Shift.xyz*onActor,sky?0.:1.)).xyz;
+    bool carried=false;
+    [branch] if(_SealMoving!=0 && !sky){
+        float3 localPoint=mul(_SealLocal,float4(pointLS,1.)).xyz;
+        carried=SealPart(localPoint);
+        if(carried)old=mul(_SealOldView,float4(localPoint,1.)).xyz;
+    }
+    [branch] if(_HingeActive>0 && !sky && !carried){
+        int joint=(int)round(255.*_HingeOwners.Load(int3(id.xy,0)).x);
+        [branch] if(joint>0 && joint<=_HingeActive){
+            carried=true;
+            old=mul(_HingeBack[joint-1],float4(pointLS,1.)).xyz;
+        }
+    }
+    float2 oldUV=(old.xy/max(.00001,old.z)*_OldLens.xy-_OldLens.zw+1.)*.5+_Samples.xy*_Dim.zw;
+    // A new history texture has undefined contents. Do not sample it or
+    // convert coordinates behind the old camera to integer texel indices.
+    [branch] if(_Samples.z<.5 || z<=.0001 || old.z<=.001 || any(oldUV<=0.) || any(oldUV>=1.)){
+        _Output[id.xy]=float4(Expand(c),z);
+        return;
+    }
+    float2 delta=(oldUV-uv)*_Dim.xy;
+    float speed=length(delta);
+    float moved=saturate(speed*.1);
+    int2 q=clamp((int2)(oldUV*_Dim.xy),0,(int2)_Dim.xy-1);
+    float4 center=_Memory.Load(int3(q,0));
+    bool pending=center.a<0.;
+    center.a=abs(center.a);
+    // A ternary lowers to five unconditional filtered fetches on FXC.
+    // Static pixels already have the exact value in the point sample.
+    float3 prior=center.rgb;
+    [branch] if(speed>=.006)prior=SampleOld(oldUV);
+    prior=Pack(prior);
+    float3 mean=0,second=0,a=c,b=c;
+    [unroll]for(int y=-1;y<2;y++){
+        [unroll]for(int x=-1;x<2;x++){
+            float3 v=block[(int)at+x+y*18];
+            mean+=v;second+=v*v;
+            a=min(a,v);b=max(b,v);
+        }
+    }
+    mean*=1./9.;
+    float3 stddev=sqrt(max(0,second*(1./9.)-mean*mean));
+    float3 r=stddev*lerp(1.85,1.18,moved)+.0017;
+    float3 low=max(a-.002,min(mean-r,c)),high=min(b+.002,max(mean+r,c));
+    float3 mid=(high+low)*.5,halfRange=(high-low)*.5;
+    float3 offset=prior-mid;
+    float3 ratio=abs(offset)/max(halfRange,.0001);
+    float stretch=max(1.,max(ratio.x,max(ratio.y,ratio.z)));
+    float3 clipped=mid+offset/ stretch;
+    // Rotating an infinite sky ray changes its local Z, but the stored sky
+    // depth remains the far plane. Doors and machinery, in contrast, can
+    // expose new surfaces while the camera itself is completely still.
+    float expected=sky?_Samples.w:old.z;
+    float tolerance=.012+.014*min(center.a,expected);
+    float mismatch=abs(center.a-expected)/tolerance;
+    float changing=saturate(speed*.72);
+    // A depth miss from a departing edge is a real reveal, not one of
+    // the subpixel static lines normally bridged by the history filter.
+    bool revealed=false;
+    [branch] if(_SealMoving!=0 && !carried && mismatch>.65){
+        float3 before=mul(_SealOldLocal,float4(old*(center.a/old.z),1.)).xyz;
+        revealed=SealPart(before);
+    }
+    [branch] if(_HingeActive>0 && !carried && mismatch>.65)
+        revealed= revealed || _HingeOwners.Load(int3(q,0)).y>.5;
+    if(revealed||carried)changing=1.;
+    bool steady=!carried&&!revealed&&_Axis.w>.5 && onActor<.001 && speed<.032;
+    // Codes 0..3 count isolated depth misses. Codes 4/5 and 6/7 record
+    // a rising or falling colour excursion on a grazing surface. Eight
+    // means an ordinary, unmarked sample.
+    uint mark=pending?(f32tof16(center.a)&7u):8u;
+    uint direction=prior.x<c.x?4u:6u;
+    bool sustain=steady && mark<4u && mismatch<.65;
+    bool accent=steady && !sky && !sustain && mismatch<1.45 && stretch>1.15 &&
+        abs(prior.x-c.x)>.015 && mark!=direction+1u;
+    bool missed=false;
+    [branch] if(accent || (!revealed && speed<.012 && mismatch>.65)){
+        int2 p=int2(id.xy);
+        int2 edge=int2(_Dim.xy)-1;
+        float4 crossZ=float4(
+            _Metres.Load(int3(max(p-int2(1,0),0),0)),
+            _Metres.Load(int3(min(p+int2(1,0),edge),0)),
+            _Metres.Load(int3(max(p-int2(0,1),0),0)),
+            _Metres.Load(int3(min(p+int2(0,1),edge),0)));
+        float4 gaps=abs(crossZ-z);
+        [branch] if(accent){
+            // An oblique row of bars can advance almost a whole pitch in
+            // one sample. On glazed tile the step can be under 0.5 mm.
+            // Test both slope and the second difference in physical depth.
+            // A mixed silhouette needs a matching centre and two neighbours.
+            float2 span=abs(crossZ.xz-crossZ.yw);
+            float2 bend=abs(crossZ.xz+crossZ.yw-2.*z);
+            bool creased=max(span.x,span.y)>.001+.003*z ||
+                max(bend.x,bend.y)>.00012+.00004*min(z,10.);
+            bool face=all(gaps<.005+.05*z);
+            bool rim=mismatch<.65 && dot(float4(gaps<.005+.025*z),1.)>=2.;
+            accent=creased && (face || rim);
+        }
+        [branch] if(!accent && speed<.012 && mismatch>.65){
+            // Only accelerate a stationary reveal if both the previous and
+            // current depth cover an entire cross. A lone sample, a grazing
+            // edge or interleaved layers of foliage do not prove disocclusion.
+            float4 previousZ=abs(float4(
+                _Memory.Load(int3(max(p-int2(1,0),0),0)).a,
+                _Memory.Load(int3(min(p+int2(1,0),edge),0)).a,
+                _Memory.Load(int3(max(p-int2(0,1),0),0)).a,
+                _Memory.Load(int3(min(p+int2(0,1),edge),0)).a));
+            float footprint=.012+.014*z;
+            bool fullBefore=all(abs(previousZ-center.a)<.012+.014*center.a);
+            bool fullNow=all(gaps<footprint);
+            if(fullBefore && fullNow)changing=1.;
+            // A wire narrower than a pixel can disappear from every tap.
+            // Require matching background on both sides in both frames.
+            if(steady && !fullBefore && min(center.a,z)<.85*max(center.a,z)){
+                float4 errors=max(abs(previousZ-z),gaps);
+                missed=min(max(errors.x,errors.y),max(errors.z,errors.w))<footprint;
+            }
+        }
+    }
+    float reveal=smoothstep(.65,3.5,mismatch)*changing;
+    float reactive=saturate((stretch-1.)*.24)*saturate(abs(prior.x-c.x)*4.);
+    float weight=min(.918,_Samples.z/(_Samples.z+1.));
+    weight*=1.-.135*moved;
+    weight*=1.-.58*reactive;
+    weight*=1.-.92*reveal;
+    if(carried)weight*=lerp(.91,.58,moved);
+    if(revealed)weight=0.;
+    weight*=1.-onActor*lerp(.19,.58,moved);
+    [branch] if(missed || sustain || accent){
+        // Bridge at most five depth misses. For a colour-only change,
+        // relax the clamp for one frame, partly admit a second change
+        // in the same direction, then resume ordinary clipping.
+        // Only marked history uses the sign and three low half-mantissa
+        // bits. The resulting <0.7% depth variation is below our support
+        // threshold. The camera's RFloat depth is never changed.
+        uint age=missed?0u:sustain?(mark==3u?8u:mark+1u):direction+(uint)(mark==direction);
+        if(age<8u)z=-f16tof32((f32tof16(z)&~7u)|age);
+        clipped=lerp(prior,clipped,(accent && mark==direction)?.25:0.);
+        weight=min(.918,_Samples.z/(_Samples.z+1.));
+    }
+    float3 mixRGB=lerp(c,clipped,weight);
+    _Output[id.xy]=float4(Expand(mixRGB),z);
+}

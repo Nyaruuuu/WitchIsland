@@ -1,0 +1,132 @@
+// Sample the preceding full resolution HDR image on the same 16 px grid
+// as the hardware rate image. Fine geometry and moving characters are protected
+// independently in both axes. The depth and all resulting images stay native.
+#pragma kernel ClearRates
+#pragma kernel UpdateRates
+#pragma kernel ReprojectRates
+#pragma target 5.0
+Texture2D<float4> _Image;
+Texture2D<float> _Metres;
+SamplerState sampler_Metres;
+RWTexture2D<uint> _Rates;          // R8_UInt, index into the viewport's shading rate table
+RWTexture2D<uint> _Memory;         // R32_UInt, 14+14 bits of hysteresis plus 2 prior flags
+float4 _Size;                      // w h tw th
+float4 _Actor;                     // camera local, +Z forward
+float4 _Up;                        // vertical axis of the physical actor in camera space
+float4 _Projection;                // signed half-extents at unit depth and scale
+float4 _RateLens, _RateOldLens;
+float4x4 _RateView;                // current to previous camera, +Z forward
+float4 _Motion;                    // motion, forced full precision, depth break, reserved
+groupshared float4 data[64];
+
+[numthreads(8,8,1)]
+void ClearRates(uint3 id : SV_DispatchThreadID){
+    if(any(id.xy>=(uint2)_Size.zw))return;
+    _Memory[id.xy]=0;
+    _Rates[id.xy]=0;
+}
+
+// One invocation per hardware tile, only on camera motion. Estimate the
+// previous tile by rotation first, then correct for finite-depth parallax.
+// Reject uncovered borders, discontinuities and contradictory neighbours
+// instead of carrying a coarse sky or wall tile onto newly visible detail.
+uint PreviousRate(int2 tile){
+    if(any(tile<0)||any(tile>=(int2)_Size.zw))return 0;
+    return (_Memory[tile]>>28)&3u;
+}
+uint ReprojectTile(uint2 tile){
+    float2 center=min(float2(tile)*16.+8.,_Size.xy-.5);
+    float2 direction=(center*2./_Size.xy-1.+_RateLens.zw)/_RateLens.xy;
+    float3 ray=mul(_RateView,float4(direction,1.,0.)).xyz;
+    if(ray.z<=.001)return 0;
+    float2 n=ray.xy/ray.z;
+    float2 rotated=(n*_RateOldLens.xy-_RateOldLens.zw+1.)*.5*_Size.xy;
+    if(any(rotated<0.)||any(rotated>=_Size.xy))return 0;
+    float anchor=_Metres.Load(int3(int2(rotated),0));
+    float3 offset=mul(_RateView,float4(0.,0.,0.,1.)).xyz;
+    if(anchor<=max(.001,offset.z))return 0;
+    float2 moved=rotated+(offset.xy-n*offset.z)*_RateOldLens.xy*(.5*_Size.xy/anchor);
+    if(any(moved<0.)||any(moved>=_Size.xy))return 0;
+    float depth=_Metres.Load(int3(int2(moved),0));
+    if(abs(depth-anchor)>.048+.2*min(depth,anchor))return 0;
+    int2 cell=int2(moved)>>4;
+    uint code=PreviousRate(cell);
+    float2 delta=moved-(float2(cell)*16.+8.);
+    int2 side=int2(sign(delta)*step(2.5,abs(delta)));
+    if(side.x!=0)code&=PreviousRate(cell+int2(side.x,0));
+    if(side.y!=0)code&=PreviousRate(cell+int2(0,side.y));
+    if(side.x!=0 && side.y!=0)code&=PreviousRate(cell+side);
+    return code;
+}
+[numthreads(8,8,1)]
+void ReprojectRates(uint3 id:SV_DispatchThreadID){
+    if(any(id.xy>=(uint2)_Size.zw))return;
+    _Rates[id.xy]=ReprojectTile(id.xy);
+}
+float Luma(int2 p){
+    float3 x=max(_Image.Load(int3(p,0)).xyz,0.0);
+    return sqrt(max(.00025,dot(x,float3(.284,.586,.13))));
+}
+[numthreads(8,8,1)]
+void UpdateRates(uint3 group: SV_GroupID,uint3 coord:SV_GroupThreadID,uint i:SV_GroupIndex){
+    // Sample across the previous 2x2 footprint. Sampling inside it would
+    // mistake replicated edge colours for flat surfaces in the next view.
+    int2 at=min((int2)(group.xy*16u+coord.xy*2u+1u),(int2)_Size.xy-2);
+    float a=Luma(at),b=Luma(at+int2(1,0)),c=Luma(at+int2(0,1)),d=Luma(at+int2(1,1));
+    float inverse=rcp(.248+.25*(a+b+c+d));
+    float2 contrast=float2(max(abs(b-a),abs(d-c)),max(abs(c-a),abs(d-b)))*inverse;
+    // A low luma contrast can conceal a hard silhouette (leaf, tracery,
+    // thin railing) against the sky. Break rate feedback at measured depth
+    // edges even where the previous colour pass used a replicated 2x2 quad.
+    float z=0.;
+    [branch] if(_Motion.z>0.){
+        // Colour tests deliberately straddle replicated quads. Depth is
+        // full rate: inspect both the owning quad and the crossing one,
+        // including the first row and column of every 16-pixel tile.
+        float4 own=_Metres.GatherRed(sampler_Metres,float2(at)/_Size.xy);
+        // D3D11 GatherRed returns the (+X,+Y) texel in lane Y.
+        // This is the actual opaque eye depth at "at", also used below.
+        z=own.y;
+        float4 across=_Metres.GatherRed(sampler_Metres,(float2(at)+1.)/_Size.xy);
+        float4 lo=min(own,across),hi=max(own,across);
+        float nearZ=min(min(lo.x,lo.y),min(lo.z,lo.w));
+        float farZ=max(max(hi.x,hi.y),max(hi.z,hi.w));
+        if(nearZ<=0. || farZ>nearZ*(1.+_Motion.z)+.048)contrast=3.;
+    }
+    [branch] if(_Actor.w>.5){
+        // Only the study harness can disable the depth discontinuity test.
+        [branch] if(_Motion.z<=0.)z=_Metres.Load(int3(at,0));
+        float2 screen=((at+.5)/_Size.xy*2-1+_RateLens.zw)*_Projection.xy;
+        float3 axis=_Up.xyz;
+        // Trace only runs with an actual opaque surface. Allow a margin
+        // around the boots-to-hat capsule for clothing and swinging hair.
+        float3 v=float3(screen,1);
+        float3 offset=v*z-_Actor.xyz;
+        float3 dr=offset-axis*clamp(dot(offset,axis),.10,1.755);
+        float scope=.772+.021*min(z,6.);
+        if(dot(dr,dr)<scope*scope && z>.001)contrast=3.;
+    }
+    data[i]=contrast.xyxy;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for(uint j=32;j>0;j>>=1){
+        if(i<j){
+            float4 other=data[i+j];
+            data[i].xy+=other.xy;
+            data[i].zw=max(data[i].zw,other.zw);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(i==0){
+        uint old=_Memory[group.xy];
+        float2 history=float2(old&16383,(old>>14)&16383)*(1.0/16383.0);
+        float2 last=float2((old>>28)&1,(old>>29)&1);
+        float2 impulse=saturate(data[0].xy*.039+data[0].zw*.19);
+        float2 level=max(impulse,lerp(history,impulse,.214));
+        float2 accept=step(level,(.338+.042*last)*_Projection.z*(1.-.205*_Motion.x));
+        if(max(level.x,level.y)>.64 || _Motion.y>.5)accept=0;
+        uint code=(uint)accept.x+2u*(uint)accept.y;
+        uint2 packed=(uint2)round(level*16383.);
+        _Rates[group.xy]=code;
+        _Memory[group.xy]=packed.x|(packed.y<<14)|(code<<28);
+    }
+}
