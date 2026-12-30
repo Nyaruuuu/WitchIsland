@@ -24,7 +24,7 @@
 
 署名示例（按实际情况修改）
 
-> [《魔女岛》](https://github.com/hittrechangming-cmyk/WitchIsland) · 芝士阿喵喵 · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) · 改动：调整了地图布局
+> [《魔女岛》](https://github.com/Nyaruuuu/WitchIsland) · 芝士阿喵喵 · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) · 改动：调整了地图布局
 
 ### 原作与第三方
 
@@ -56,7 +56,7 @@
 
 クレジット例（変更点は実際の内容に合わせてください）
 
-> [『魔女岛』](https://github.com/hittrechangming-cmyk/WitchIsland) · 芝士阿喵喵 · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) · マップの配置を変更
+> [『魔女岛』](https://github.com/Nyaruuuu/WitchIsland) · 芝士阿喵喵 · [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) · マップの配置を変更
 
 ### 原作・第三者の権利
 

@@ -2,7 +2,7 @@
 
 # 编辑与构建 WitchIsland
 
-从 [v1.0.0 发布页](https://github.com/hittrechangming-cmyk/WitchIsland/releases/tag/v1.0.0) 下载完整 **Unity6** 工程。若文件名以 `.001`、`.002` 等结尾，把所有分卷放在同一目录，只解压 `.001`。选择较短的可写路径，解压后应看到 `Unity6/Assets` 和 `Unity6/ProjectSettings`。
+从 [v1.0.0 发布页](https://github.com/Nyaruuuu/WitchIsland/releases/tag/v1.0.0) 下载完整 **Unity6** 工程。若文件名以 `.001`、`.002` 等结尾，把所有分卷放在同一目录，只解压 `.001`。选择较短的可写路径，解压后应看到 `Unity6/Assets` 和 `Unity6/ProjectSettings`。
 
 仓库 `Source/` 沿用完整工程的相对路径，收录脚本、着色器、原生插件源码、生成器、对应的 Unity 元文件和包清单，方便查阅差异。GitHub 自动生成的 Source code 压缩包与此目录一样，不含运行所需的大型资源。完整工程已包含实际资源，无需 Git LFS。
 

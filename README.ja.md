@@ -8,14 +8,14 @@
 
 すぐに遊べる Windows 版と、編集可能な Unity プロジェクト一式を公開しています。自由に探索を楽しんでください。このプロジェクトをもとにした制作や改良も歓迎します。
 
-## ダウンロード　[v1.0.0](https://github.com/hittrechangming-cmyk/WitchIsland/releases/tag/v1.0.0)
+## ダウンロード　[v1.0.0](https://github.com/Nyaruuuu/WitchIsland/releases/tag/v1.0.0)
 
 | 版 | ダウンロード | 合計 | 内容 |
 | --- | --- | ---: | --- |
-| **Windows x64** | [ZIP をダウンロード](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Windows-x64.zip) | 1.57 GiB | 展開してすぐに遊べる実行版 |
-| **Unity 6** | [7z をダウンロード](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Unity6.7z) | 1.53 GiB | シーン・アセット・ソースを含む編集用プロジェクト一式 |
+| **Windows x64** | [ZIP をダウンロード](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Windows-x64.zip) | 1.57 GiB | 展開してすぐに遊べる実行版 |
+| **Unity 6** | [7z をダウンロード](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Unity6.7z) | 1.53 GiB | シーン・アセット・ソースを含む編集用プロジェクト一式 |
 
-[SHA-256 チェックサム](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/SHA256SUMS.txt)
+[SHA-256 チェックサム](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/SHA256SUMS.txt)
 
 ## 主な機能
 

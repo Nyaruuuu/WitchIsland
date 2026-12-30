@@ -8,14 +8,14 @@
 
 本项目提供 Windows 独立游玩版与完整的 Unity 工程，供玩家自由探索，也欢迎社区创作者在此基础上进行二次开发。
 
-## 下载　[v1.0.0](https://github.com/hittrechangming-cmyk/WitchIsland/releases/tag/v1.0.0)
+## 下载　[v1.0.0](https://github.com/Nyaruuuu/WitchIsland/releases/tag/v1.0.0)
 
 | 版本 | 下载 | 总大小 | 内容 |
 | --- | --- | ---: | --- |
-| **Windows x64** | [下载 ZIP](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Windows-x64.zip) | 1.57 GiB | 解压即可游玩 |
-| **Unity 6** | [下载 7z](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Unity6.7z) | 1.53 GiB | 含场景、资源和源码的完整可编辑工程 |
+| **Windows x64** | [下载 ZIP](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Windows-x64.zip) | 1.57 GiB | 解压即可游玩 |
+| **Unity 6** | [下载 7z](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/WitchIsland-v1.0.0-Unity6.7z) | 1.53 GiB | 含场景、资源和源码的完整可编辑工程 |
 
-[SHA-256 校验清单](https://github.com/hittrechangming-cmyk/WitchIsland/releases/download/v1.0.0/SHA256SUMS.txt)
+[SHA-256 校验清单](https://github.com/Nyaruuuu/WitchIsland/releases/download/v1.0.0/SHA256SUMS.txt)
 
 ## 主要功能
 
